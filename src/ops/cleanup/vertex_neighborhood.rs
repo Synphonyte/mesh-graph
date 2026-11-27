@@ -860,7 +860,9 @@ impl MeshGraph {
                 removed_halfedges.extend(hes);
                 removed_faces.push(face_id2);
 
-                // TODO : Handle the case when there is only one halfedge?
+                // Fewer than two survivors means the two faces were the only ones on
+                // those edges, so there is no pair left to re-link. A mesh the cleanup
+                // can produce never gets here; a wire edge in the input can.
                 if halfedges_of_faces.len() >= 2 {
                     for [he_id1, he_id2] in halfedges_of_faces.iter().copied().array_combinations()
                     {

@@ -889,8 +889,6 @@ impl MeshGraph {
         &mut self,
         halfedge_id: HalfedgeId,
     ) -> Option<(HalfedgeId, VertexId, VertexId, Vec3)> {
-        // TODO : consider boundary edge
-        //
         //          end_vertex
         //  .            .            .
         // ( ) ◀─────── ( ) ───────▶ ( )
@@ -1122,7 +1120,6 @@ impl MeshGraph {
         // {
         //     self.log_he_rerun("collapse/he", halfedge_id);
         // }
-        // TODO : consider border vertices
 
         let he = *unwrap_or_return!(
             self.halfedges.get(halfedge_id),

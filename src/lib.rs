@@ -1419,7 +1419,9 @@ impl MeshGraph {
             let diff_a = pos_c - pos_a;
             let diff_b = pos_c - pos_b;
 
-            // TODO : normalizing necessary here?
+            // Unnormalized on purpose: the cross product carries the triangle's area, so
+            // the sum below weights large triangles more. `normalize_vertex_normals`
+            // normalizes the result once, after every face has contributed.
             let face_normal = diff_a.cross(diff_b);
 
             for v_id in [a, b, c] {
