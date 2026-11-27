@@ -5,6 +5,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `project_local_point_and_get_location` decides which side of the surface a point is
+  on from the vertex normals interpolated at the projection, not from one corner's
+  normal. A single corner can point to the other side of the face near a sharp corner
+  and invert inside/outside; without complete normals the face's own normal is used.
+- Added `MeshGraph::cast_local_ray_and_get_face`: a ray cast that also names the face
+  it hit. Callers used to cast a ray and then project the hit point back onto the mesh
+  to find the face, which is a second BVH query and can name a face the ray did not
+  hit.
 - Documented that `merge_vertices_one_rings` does not join two vertices whose stars
   touch a border: it removes the faces around them and builds no band. To stitch two
   borders, use `merge_vertices` or `zip_coincident_patches`.
