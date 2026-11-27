@@ -75,7 +75,40 @@ impl Selection {
         vertices
     }
 
-    // TODO : also resolve to faces
+    /// Resolves the selection to the faces it covers: the explicitly selected ones, the
+    /// face of every selected halfedge, and every face a selected vertex is a corner of.
+    ///
+    /// A selected halfedge covers the face it belongs to, not its twin's, so resolving a
+    /// face to its halfedges and back returns that face and no more. A selected vertex
+    /// covers all of its faces, which is what makes a vertex selection usable as a face
+    /// selection.
+    ///
+    /// Ids that are no longer live are skipped rather than panicking — a `Selection`
+    /// holds bare keys and any topology change can invalidate them. Use
+    /// [`Self::retain_live`] to drop them.
+    pub fn resolve_to_faces(&self, mesh_graph: &MeshGraph) -> HashSet<FaceId> {
+        let mut faces = self.faces.clone();
+
+        for halfedge in &self.halfedges {
+            let Some(he) = mesh_graph.halfedges.get(*halfedge) else {
+                error!("Halfedge not found");
+                continue;
+            };
+            if let Some(face_id) = he.face {
+                faces.insert(face_id);
+            }
+        }
+
+        for vertex in &self.vertices {
+            let Some(vertex) = mesh_graph.vertices.get(*vertex) else {
+                error!("Vertex not found");
+                continue;
+            };
+            faces.extend(vertex.faces(mesh_graph));
+        }
+
+        faces
+    }
 
     #[instrument(skip(mesh_graph))]
     /// Grows the selection by neighboring vertices. It returns the new vertices.
@@ -291,6 +324,8 @@ impl_from_for_selection!(HashSet);
 
 #[cfg(test)]
 mod tests {
+    use glam::Vec3;
+
     use super::*;
     use crate::utils::build_grid;
 
@@ -329,7 +364,7 @@ mod tests {
     }
 
     /// A selection naming every vertex, halfedge and face reaches the stale-halfedge
-    /// and stale-vertex lookup sites the faces-only fixture above cannot. Both
+    /// and stale-vertex lookup sites the faces-only fixture above cannot. All three
     /// resolves must complete without panicking, and every id that was still live in
     /// the selection must still appear in the corresponding result - the unfiltered
     /// seed (`self.vertices.clone()` / `self.halfedges.clone()`) passes live explicit
@@ -358,6 +393,12 @@ mod tests {
             .copied()
             .filter(|he_id| mg.halfedges.contains_key(*he_id))
             .collect();
+        let live_faces_before: HashSet<FaceId> = selection
+            .faces
+            .iter()
+            .copied()
+            .filter(|f_id| mg.faces.contains_key(*f_id))
+            .collect();
 
         assert!(
             live_vertices_before.len() < selection.vertices.len(),
@@ -366,6 +407,7 @@ mod tests {
 
         let resolved_halfedges = selection.resolve_to_halfedges(&mg);
         let resolved_vertices = selection.resolve_to_vertices(&mg);
+        let resolved_faces = selection.resolve_to_faces(&mg);
 
         for v_id in &live_vertices_before {
             assert!(
@@ -379,5 +421,80 @@ mod tests {
                 "live halfedge {he_id:?} missing from resolve_to_halfedges"
             );
         }
+        for f_id in &live_faces_before {
+            assert!(
+                resolved_faces.contains(f_id),
+                "live face {f_id:?} missing from resolve_to_faces"
+            );
+        }
+    }
+
+    /// A selected vertex covers every face it is a corner of, which is what makes face
+    /// selection reachable from a vertex selection.
+    #[test]
+    fn test_resolve_to_faces_covers_the_faces_around_a_vertex() {
+        let mg = build_grid(3);
+        let v_id = mg
+            .vertices
+            .iter()
+            .find(|(v_id, _)| mg.positions.get(*v_id).copied() == Some(Vec3::new(1.0, 1.0, 0.0)))
+            .map(|(v_id, _)| v_id)
+            .expect("the grid has a vertex at (1, 1)");
+        let selection = Selection {
+            vertices: HashSet::from_iter([v_id]),
+            ..Default::default()
+        };
+
+        let expected: HashSet<FaceId> = mg
+            .faces
+            .iter()
+            .filter(|(_, face)| face.vertices(&mg).any(|corner| corner == v_id))
+            .map(|(face_id, _)| face_id)
+            .collect();
+        let resolved = selection.resolve_to_faces(&mg);
+
+        assert_eq!(resolved, expected);
+        assert_eq!(
+            resolved.len(),
+            6,
+            "an interior grid vertex is a corner of six triangles"
+        );
+    }
+
+    /// A selected halfedge covers the face it belongs to, not its twin's: resolving a face
+    /// to its halfedges and back returns that face alone.
+    #[test]
+    fn test_resolve_to_faces_does_not_grow_a_face_selection() {
+        let mg = build_grid(3);
+        // An interior face, so every one of its edges has a face on the other side too -
+        // a boundary face could not show the twin being left out.
+        let interior_face_id = mg
+            .faces
+            .iter()
+            .find(|(_, face)| {
+                face.halfedges(&mg).all(|he_id| {
+                    mg.halfedges
+                        .get(he_id)
+                        .and_then(|he| he.twin)
+                        .and_then(|twin_id| mg.halfedges.get(twin_id))
+                        .is_some_and(|twin| twin.face.is_some())
+                })
+            })
+            .map(|(face_id, _)| face_id)
+            .expect("a 3x3 grid has interior faces");
+        let selection = Selection {
+            faces: HashSet::from_iter([interior_face_id]),
+            ..Default::default()
+        };
+
+        let around = selection.resolve_to_faces(&mg);
+        let round_trip = Selection {
+            halfedges: selection.resolve_to_halfedges(&mg),
+            ..Default::default()
+        }
+        .resolve_to_faces(&mg);
+
+        assert_eq!(around, HashSet::from_iter([interior_face_id]));
+        assert_eq!(round_trip, around);
     }
 }

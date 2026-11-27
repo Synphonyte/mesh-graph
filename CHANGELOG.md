@@ -5,6 +5,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added `Selection::resolve_to_faces`: the explicit faces, plus the face of every
+  selected halfedge and every face a selected vertex is a corner of. A halfedge covers
+  the face it belongs to, not its twin's, so resolving a face to its halfedges and back
+  does not grow the selection.
 - `project_local_point_and_get_location` decides which side of the surface a point is
   on from the vertex normals interpolated at the projection, not from one corner's
   normal. A single corner can point to the other side of the face near a sharp corner
