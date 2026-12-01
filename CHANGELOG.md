@@ -106,7 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the holes its own removals open
 - Every map and set in the crate uses a fixed-seed hasher, so the same input produces
   the same ids and the same mesh on every run. New dependency: `foldhash`
-- Updated `bevy` to `0.20`, `parry3d` to `0.31` and `rerun` to `0.40`. The Bevy 0.20
+- Updated `bevy` to `0.20`, `parry3d` to `0.31` and `rerun` to `0.43`. The Bevy 0.20
   bump required no source changes; parry's composite point query now reports the
   sub-shape separately, so `MeshGraph`'s projections carry the triangle that answered
   in `PointProjection::subshape`
