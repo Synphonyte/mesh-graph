@@ -14,13 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `collapse_until_edges_above_min_length` only normalizes the vertex seeds instead of
   rebuilding every outgoing list: a converged pass went from 1.15 ms to 0.19 ms at
   58,016 halfedges, and the rebuild was ~80% of a brush stroke's collapse phase. The rebuild was re-imposing
-  a canonical list order as well, and four places in `merge_vertices_one_rings` read that
-  order positionally, so the weld changed with it; those now choose by halfedge id
+  a canonical list order as well, and `merge_vertices_one_rings` read that order
+  positionally, so the weld changed with it; those places choose by halfedge id now
 - `merge_vertices_one_rings` no longer depends on the order of a vertex's outgoing list:
   the opened loop half, the region's breadth-first order and the face-removal batch are
-  chosen by id rather than by list position. Pinned by
-  `test_merge_one_ring_shape_is_independent_of_outgoing_list_order`, which rotates every
-  list before the merge
+  chosen by id rather than by list position, and the fan split in
+  `split_disconnected_neighborhoods` starts its walks by id, so which fan keeps the
+  original vertex id does not follow the list either. Pinned by
+  `test_merge_one_ring_is_independent_of_outgoing_list_order`, which rotates every list
+  before the merge and requires the same mesh back, ids included
 - Added `MeshGraph::normalize_seeds`: the seed half of `rebuild_outgoing_halfedges`,
   11x cheaper (0.065 ms against 0.711 ms at 58,016 halfedges / 9,801 vertices) because
   it leaves the outgoing lists, which every removal already maintains, alone. Not a

@@ -173,12 +173,11 @@ impl MeshGraph {
         let mut new_vertices = Vec::new();
 
         // The outgoing star is stored as a list, and that list order is what
-        // every other traversal of this vertex sees. Drive the fan walks from
-        // it directly instead of from a hash set built out of it: picking the
-        // walk start with `iter().next()` would make both the component that
-        // gets split off and the write-back order below depend on the set's
-        // iteration order rather than on the mesh. The set is kept only as the
-        // "not yet walked" membership test.
+        // every other traversal of this vertex sees, so it is kept as it is for the
+        // write-back below. The walks themselves start in *id* order rather than in list
+        // order: the fan that is split off keeps `vertex_id` and the others get new ids, so
+        // the list order - which follows the op history rather than the mesh - would
+        // otherwise decide which fan keeps the original id.
         let prev_outgoing_halfedges = self
             .outgoing_halfedges
             .get(vertex_id)
@@ -188,7 +187,10 @@ impl MeshGraph {
         let mut outgoing_halfedges =
             HashSet::<HalfedgeId>::from_iter(prev_outgoing_halfedges.iter().copied());
 
-        for &start_he_id in &prev_outgoing_halfedges {
+        let mut walk_starts = prev_outgoing_halfedges.clone();
+        walk_starts.sort_unstable();
+
+        for &start_he_id in &walk_starts {
             if !outgoing_halfedges.contains(&start_he_id) {
                 continue;
             }

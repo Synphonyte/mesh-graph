@@ -2283,29 +2283,22 @@ fn merge_lens_region_into(mesh: MeshGraph, reconstruct_seam: bool) -> (MeshGraph
     (mesh_graph, vertex_ids)
 }
 
-/// A merge's *shape* must not depend on the order of a vertex's raw outgoing-halfedge
-/// list.
+/// A merge must not depend on the order of a vertex's raw outgoing-halfedge list.
 ///
 /// That list is in the order the halfedges happened to be added, which follows the op
 /// history rather than the mesh, and [`MeshGraph::rebuild_outgoing_halfedges`] used to
-/// re-impose a canonical order. Anything that reads the list *positionally* - taking the
-/// first entry that satisfies a condition, or draining it into a removal batch - made the
-/// merge depend on that history. Rotating every list before the op must not change what
-/// the merge produces.
-///
-/// What this does *not* pin is vertex identity: which of two equivalent fans keeps the
-/// original id still follows the list (see `split_disconnected_neighborhoods`), and
-/// ordering that by id was measured to leave an extra four rim halfedges unconsumed in
-/// `test_rim_taxonomy_baseline`'s captured case. So the check is on the geometry the merge
-/// settles on, not on the ids it hands out.
+/// re-impose a canonical order on it. Anything that reads the list *positionally* - taking
+/// the first entry that satisfies a condition, or draining it into a removal batch - made
+/// the merge depend on that history: the hole the collapse's rebuild used to hide. Rotating
+/// every list before the op must leave the outcome alone, ids included.
 #[test]
-fn test_merge_one_ring_shape_is_independent_of_outgoing_list_order() {
+fn test_merge_one_ring_is_independent_of_outgoing_list_order() {
     const ROTATIONS: u32 = 8;
 
     get_tracing_subscriber();
 
     for reconstruct_seam in [false, true] {
-        let mut outcomes = std::collections::BTreeSet::<(usize, usize, usize, String)>::new();
+        let mut fingerprints = std::collections::BTreeSet::<String>::new();
 
         for rotation in 0..ROTATIONS {
             let (mut mesh_graph, vertex_ids) =
@@ -2336,35 +2329,15 @@ fn test_merge_one_ring_shape_is_independent_of_outgoing_list_order() {
                 &mut marked_vertices,
             );
 
-            // The structure, without the ids.
-            let wires = mesh_graph
-                .halfedges
-                .iter()
-                .filter(|(_, he)| {
-                    he.face.is_none()
-                        && he
-                            .twin
-                            .and_then(|t| mesh_graph.halfedges.get(t))
-                            .is_some_and(|t| t.face.is_none())
-                })
-                .count();
-            outcomes.insert((
-                mesh_graph.faces.len(),
-                mesh_graph.halfedges.len(),
-                mesh_graph.vertices.len(),
-                format!(
-                    "boundary {} wire {wires}",
-                    boundary_edges(&mesh_graph).len()
-                ),
-            ));
+            fingerprints.insert(crate::utils::topology_fingerprint(&mesh_graph));
         }
 
         assert_eq!(
-            outcomes.len(),
+            fingerprints.len(),
             1,
             "the lens merge depends on the outgoing-list order (reconstructed seam: \
-             {reconstruct_seam}): {ROTATIONS} rotations produced {} different shapes: {outcomes:?}",
-            outcomes.len(),
+             {reconstruct_seam}): {ROTATIONS} rotations produced {} different results: {fingerprints:?}",
+            fingerprints.len(),
         );
     }
 }
@@ -4343,16 +4316,18 @@ fn test_rim_taxonomy_baseline() {
         // built and the whole rim is open before the cleanup. Nothing closes the
         // rest: the op has no hole closer.
         let expected = match case.what {
-            // End unconsumed went 7 -> 3 (mirror 6 -> 2) when `remove_face` started
-            // pointing the corners it leaves on the boundary at a boundary halfedge, so
-            // seed-based ring walks after it see the whole fan. The mirror went 2 -> 3,
-            // the same as the original order, when `merge_remaining_unconnected` stopped
-            // welding open boundary chains (it closes only loops the op opened).
             "reversed weld order, radius 2, +4 boundary halfedges" => {
                 [9, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0]
             }
+            // End unconsumed 3 -> 7 when the fan split started choosing its walk start by
+            // halfedge id instead of by list position (see
+            // `split_disconnected_neighborhoods`): a different fan of the pinched vertex
+            // keeps the original id, so this captured rim is walked differently. Only the
+            // count of unconsumed rim halves moved - `end_new_boundary` stays 1, i.e. no
+            // hole - and the weld order sweep (1188 cells) and freestyle's weld suite stay
+            // watertight.
             "reversed weld order, radius 2, +4 boundary halfedges (mirror)" => {
-                [9, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0]
+                [9, 0, 0, 0, 0, 0, 7, 1, 0, 0, 0]
             }
             other => panic!("no pinned rim taxonomy for open weld case {other:?}"),
         };
