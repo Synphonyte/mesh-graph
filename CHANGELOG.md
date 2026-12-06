@@ -5,6 +5,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added `subdivide_until_edges_below_max_length_around`: the subdivision half of the same
+  story - a caller that moved a region made the edges incident to what it moved longer, so the
+  pass is seeded there. It needs less growth than the collapse: a split moves no existing
+  vertex, so only the halves a split creates can still be too long. Measured on a
+  55,680-halfedge grid: 0.139 ms against 0.026 ms in band, and 0.213 against 0.037 ms for a
+  stroke that stretches one vertex, with the same 18 halfedges added by both
+- `collapse_until_edges_above_min_length_around` now reports the vertices it moved and created
+  (`moved_out`), pruned to live ids. A collapse to a midpoint lengthens some of the survivor's
+  edges, so a pass that runs after it - the subdivision above all - has to be seeded where the
+  collapse worked, not only where the caller did
 - Added `collapse_until_edges_above_min_length_around`: the collapse pass seeded from the
   vertices a caller just changed, for the case that follows an initial whole-mesh pass (a brush
   stroke, a deformed patch, a weld's moved vertices). It measures the edges incident to the

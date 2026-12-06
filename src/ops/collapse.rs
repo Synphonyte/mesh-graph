@@ -183,6 +183,7 @@ impl MeshGraph {
             min_length_squared,
             &CollapseRegion::WholeMesh,
             marked_vertices,
+            None,
         )
     }
 
@@ -202,6 +203,11 @@ impl MeshGraph {
     ///
     /// Stale ids in `vertices` are skipped; a dead vertex has no edges left to seed.
     ///
+    /// `moved_out` collects every vertex this run moved or created - each collapse's survivor
+    /// and the vertices its cleanup split off it. A collapse to a midpoint lengthens some of
+    /// the survivor's edges, so a pass that runs after this one (the subdivision above all)
+    /// has to be seeded where this one worked, not only where the caller did.
+    ///
     /// The outcome is about the region: [`EdgeLengthCleanup::Converged`] means no candidate
     /// this pass could reach is left below the threshold, not that the whole mesh is in band.
     ///
@@ -213,6 +219,7 @@ impl MeshGraph {
         vertices: impl IntoIterator<Item = VertexId>,
         min_length_squared: f32,
         marked_vertices: &mut HashSet<VertexId>,
+        moved_out: &mut HashSet<VertexId>,
     ) -> EdgeLengthCleanup {
         // Both directions, like `run_scoped`: which half of a pair is the map's key is
         // recomputed from the twins, and a re-pairing during the run can change it.
@@ -233,6 +240,7 @@ impl MeshGraph {
             min_length_squared,
             &CollapseRegion::Around(seeds),
             marked_vertices,
+            Some(moved_out),
         )
     }
 
@@ -271,6 +279,7 @@ impl MeshGraph {
                 min_length_squared,
                 &CollapseRegion::Fixed(scope),
                 marked_vertices,
+                None,
             )
         })
     }
@@ -280,7 +289,9 @@ impl MeshGraph {
         min_length_squared: f32,
         region: &CollapseRegion<'_>,
         marked_vertices: &mut HashSet<VertexId>,
+        moved_out: Option<&mut HashSet<VertexId>>,
     ) -> EdgeLengthCleanup {
+        let mut moved_out = moved_out;
         #[cfg(feature = "instrumentation")]
         crate::set_current_op("collapse");
         #[cfg(feature = "instrumentation")]
@@ -452,6 +463,15 @@ impl MeshGraph {
             }
             let before_pairs = step_renames.resolve(&before_pairs);
             let before_wires = step_renames.resolve(&before_wires);
+
+            // A collapse moves the survivor and can split it, so those are the vertices whose
+            // star changed - which is what a caller needs to seed whatever it runs next (the
+            // subdivision's edges were not stretched by the deformation, but they can be by a
+            // collapse to a midpoint).
+            if let Some(moved_out) = moved_out.as_deref_mut() {
+                moved_out.insert(min_start_v_id);
+                moved_out.extend(collapse_edge_result.added_vertices.iter().copied());
+            }
 
             // Whatever is boundary around the survivor now and was not before is this op's:
             // record the halves themselves, so later steps can rename vertices freely.
@@ -657,6 +677,11 @@ impl MeshGraph {
         // cleanup creates, so it has to be pruned of the ones it destroys as well, or
         // callers are handed dead keys.
         marked_vertices.retain(|v_id| self.vertices.contains_key(*v_id));
+        // A survivor reported early can be absorbed by a later step of the same run, so the
+        // report is pruned like the marked set: a caller can only act on live ids.
+        if let Some(moved_out) = moved_out {
+            moved_out.retain(|v_id| self.vertices.contains_key(*v_id));
+        }
 
         #[cfg(feature = "instrumentation")]
         if self.probe_chain_integrity("collapse_until_edges_above_min_length") {

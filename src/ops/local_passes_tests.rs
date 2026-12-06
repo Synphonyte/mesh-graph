@@ -100,6 +100,7 @@ fn test_local_collapse_converges_the_region_it_reaches() {
         [fixture.seed],
         fixture.threshold,
         &mut HashSet::default(),
+        &mut HashSet::default(),
     );
     assert!(mesh_invariant_violations(&around).is_empty());
 
@@ -151,6 +152,50 @@ fn test_local_collapse_converges_the_region_it_reaches() {
     let _ = outcome;
 }
 
+/// The pass reports every vertex it moved: a collapse moves the survivor to the midpoint, and
+/// a following pass (the subdivision above all) has to be seeded where the collapse worked, not
+/// only where the caller did.
+#[test]
+fn test_local_collapse_reports_what_it_moved() {
+    let fixture = squeezed();
+    let mut mesh = fixture.mesh.clone();
+    let first_faces = mesh.faces.len();
+    let positions_before: Vec<(VertexId, Vec3)> =
+        mesh.positions.iter().map(|(v, p)| (v, *p)).collect();
+    let mut moved: HashSet<VertexId> = HashSet::default();
+
+    mesh.collapse_until_edges_above_min_length_around(
+        [fixture.seed],
+        fixture.threshold,
+        &mut HashSet::default(),
+        &mut moved,
+    );
+
+    assert!(
+        mesh.faces.len() < first_faces,
+        "the fixture is vacuous: nothing collapsed"
+    );
+    for v in &moved {
+        assert!(
+            mesh.vertices.contains_key(*v),
+            "reported a vertex it destroyed"
+        );
+    }
+
+    // Every vertex whose position changed is in the report.
+    let changed: HashSet<VertexId> = positions_before
+        .iter()
+        .filter(|(v, before)| mesh.positions.get(*v).is_some_and(|after| after != before))
+        .map(|(v, _)| *v)
+        .collect();
+    assert!(!changed.is_empty(), "the fixture moved nothing");
+    let unreported: Vec<VertexId> = changed.difference(&moved).copied().collect();
+    assert!(
+        unreported.is_empty(),
+        "the pass moved {unreported:?} without reporting them"
+    );
+}
+
 #[test]
 fn test_local_collapse_leaves_a_separate_cluster_alone() {
     const N: usize = 16;
@@ -173,7 +218,12 @@ fn test_local_collapse_leaves_a_separate_cluster_alone() {
     );
     let faces = mesh.faces.len();
 
-    mesh.collapse_until_edges_above_min_length_around([seed], threshold, &mut HashSet::default());
+    mesh.collapse_until_edges_above_min_length_around(
+        [seed],
+        threshold,
+        &mut HashSet::default(),
+        &mut HashSet::default(),
+    );
 
     assert!(mesh_invariant_violations(&mesh).is_empty());
     assert!(
@@ -206,8 +256,12 @@ fn test_local_collapse_on_an_in_band_mesh_does_nothing() {
     let faces = mesh.faces.len();
     let vertices = mesh.vertices.len();
 
-    let outcome =
-        mesh.collapse_until_edges_above_min_length_around([seed], 0.5, &mut HashSet::default());
+    let outcome = mesh.collapse_until_edges_above_min_length_around(
+        [seed],
+        0.5,
+        &mut HashSet::default(),
+        &mut HashSet::default(),
+    );
 
     assert_eq!(outcome, EdgeLengthCleanup::Converged);
     assert_eq!(mesh.faces.len(), faces);
@@ -228,8 +282,12 @@ fn test_local_collapse_skips_dead_seed_ids() {
     assert!(!dead.is_empty(), "the fixture absorbed no vertex");
 
     let faces = mesh.faces.len();
-    let outcome =
-        mesh.collapse_until_edges_above_min_length_around(dead, 1.5, &mut HashSet::default());
+    let outcome = mesh.collapse_until_edges_above_min_length_around(
+        dead,
+        1.5,
+        &mut HashSet::default(),
+        &mut HashSet::default(),
+    );
 
     assert_eq!(outcome, EdgeLengthCleanup::Converged);
     assert_eq!(mesh.faces.len(), faces);
