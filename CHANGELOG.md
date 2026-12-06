@@ -5,6 +5,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Removing a halfedge now repairs the seed of the vertex it started at: a seed is a raw
+  pointer into the halfedge slotmap, so a removal anywhere left it dangling at a vertex
+  whose own star need not have changed, and `Vertex::is_boundary` plus every ring walk
+  then read the wrong fan until something rebuilt the whole mesh. Fixed at the removal
+  sites (`remove_only_halfedge`, `remove_only_halfedge_and_twin`, `remove_face`,
+  `remove_halfedge_face`, `collapse_edge`)
+- Added `MeshGraph::normalize_seeds`: the seed half of `rebuild_outgoing_halfedges`,
+  11x cheaper (0.065 ms against 0.711 ms at 58,016 halfedges / 9,801 vertices) because
+  it leaves the outgoing lists, which every removal already maintains, alone. Not a
+  substitute where a consumer depends on the list *order* the rebuild imposes - the
+  lists never differ in content, but ~800 of 1100 vertices differ in order per pass
+- `seed_boundary_around` collects its centres in a set instead of scanning a `Vec` for
+  each one, and re-seeds them through an uninstrumented helper: a caller that hands it a
+  whole rebuilt star list paid a quadratic membership test and a tracing span per vertex
 - Added `Selection::resolve_to_faces`: the explicit faces, plus the face of every
   selected halfedge and every face a selected vertex is a corner of. A halfedge covers
   the face it belongs to, not its twin's, so resolving a face to its halfedges and back

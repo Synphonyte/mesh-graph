@@ -2,7 +2,6 @@ use tracing::{error, instrument};
 
 use slotmap::SlotMap;
 
-use crate::ops::remove::push_unique;
 use crate::{Halfedge, HalfedgeId, MeshGraph, VertexId};
 
 /// See [`MeshGraph::boundary_outgoing_halfedge`]. Takes the parts it reads, so
@@ -29,6 +28,12 @@ impl MeshGraph {
             return;
         }
 
+        self.reseed_boundary_halfedge(vertex_id);
+    }
+
+    /// The body of [`Self::make_outgoing_halfedge_boundary_if_possible`] without its tracing
+    /// span, for callers that run it once per vertex of a neighbourhood.
+    pub(crate) fn reseed_boundary_halfedge(&mut self, vertex_id: VertexId) {
         if let Some(boundary_he_id) = self.boundary_outgoing_halfedge(vertex_id) {
             self.vertices[vertex_id].outgoing_halfedge = Some(boundary_he_id);
         }
@@ -51,22 +56,31 @@ impl MeshGraph {
 
     /// Calls [`Self::make_outgoing_halfedge_boundary_if_possible`] on each live vertex of
     /// `centers` and on each vertex of their one-rings.
+    ///
+    /// A set rather than a `Vec` with a linear membership test: a caller can pass every vertex
+    /// a whole-mesh pass rebuilt (thousands), and the scan would then be quadratic. The order
+    /// does not matter - each vertex's seed is derived from its own outgoing list alone.
+    ///
+    /// Each centre and ring vertex gets [`Self::repair_seed_after_removal`], not just the
+    /// boundary preference: a vertex here can hold a seed that a removal in the same op made
+    /// dead while having no boundary halfedge left to point at, and a boundary-only pass
+    /// would leave that seed dangling.
     pub(crate) fn seed_boundary_around(&mut self, centers: impl IntoIterator<Item = VertexId>) {
-        let mut vertices: Vec<VertexId> = Vec::new();
+        let mut vertices: crate::hash::HashSet<VertexId> = crate::hash::HashSet::default();
         for center in centers {
             let Some(out) = self.outgoing_halfedges.get(center) else {
                 continue;
             };
-            push_unique(&mut vertices, center);
+            vertices.insert(center);
             for he_id in out {
                 if let Some(he) = self.halfedges.get(*he_id) {
-                    push_unique(&mut vertices, he.end_vertex);
+                    vertices.insert(he.end_vertex);
                 }
             }
         }
         for v_id in vertices {
             if self.vertices.contains_key(v_id) {
-                self.make_outgoing_halfedge_boundary_if_possible(v_id);
+                self.repair_seed_after_removal(v_id);
             }
         }
     }

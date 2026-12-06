@@ -840,6 +840,25 @@ impl MeshGraph {
         }
     }
 
+    /// Repairs a vertex's seed after a halfedge it names went away.
+    ///
+    /// A seed is a raw pointer into the halfedge slotmap, so removing a halfedge leaves the
+    /// seed of the vertex it started at dangling - and that vertex's own star need not have
+    /// changed otherwise. Only the removed halfedge's start vertex can have named it, so
+    /// repairing that vertex at the removal is exact, and it is what keeps the seeds honest
+    /// between ops instead of between whole-mesh passes. (It does not by itself make a
+    /// whole-mesh [`Self::rebuild_outgoing_halfedges`] unnecessary: see [`Self::normalize_seeds`].)
+    ///
+    /// Two things are repaired: a dead seed is replaced with a live outgoing halfedge, and a
+    /// boundary vertex is pointed at one of its boundary halfedges (a removal can make it a
+    /// boundary vertex, or leave its seed on an interior halfedge).
+    pub(crate) fn repair_seed_after_removal(&mut self, vertex_id: VertexId) {
+        self.reseed_outgoing_if_dead(vertex_id);
+        if self.vertices.contains_key(vertex_id) {
+            self.reseed_boundary_halfedge(vertex_id);
+        }
+    }
+
     /// Debug probe (`instrumentation` feature): reports once per process when a
     /// halfedge removal takes a halfedge that still
     /// belongs to a *live* face — a face that is not being dismantled by the same call
@@ -1523,6 +1542,22 @@ impl MeshGraph {
         }
     }
 
+    /// Rebuilds the outgoing-halfedge lists of every vertex and normalizes their seed
+    /// pointers (`vertices[v].outgoing_halfedge`) - see the notes at the end of the body for
+    /// what "normalize" means for a boundary vertex.
+    ///
+    /// Building a mesh does not seed it: [`Self::add_halfedge`] and [`Self::add_face`] keep
+    /// the outgoing lists up to date but never touch the seed, which stays `None` until an op
+    /// sets it. Everything that reads a seed - [`Vertex::is_boundary`](crate::Vertex::is_boundary),
+    /// `one_ring`, `faces`, ... - therefore learns the truth only once this has run (directly
+    /// or through an op that calls it, e.g. `collapse_until_edges_above_min_length`).
+    ///
+    /// Where exactly that happens is part of behaviour downstream ops were tuned against:
+    /// seeding at construction instead (in `add_face`, where a member's face first becomes
+    /// known) is a one-line change that fixes `is_boundary` on a freshly built mesh, and it
+    /// changed a weld result in freestyle-sculpt's `eroding_a_thin_box_follows_the_mesh_not_the_solid`
+    /// fixture - the weld walks rings from the seed, so its merge order depends on when the
+    /// seeds were last normalized.
     pub fn rebuild_outgoing_halfedges(&mut self) {
         self.outgoing_halfedges.clear();
 
@@ -1548,16 +1583,37 @@ impl MeshGraph {
             entry.or_default().push(twin_id);
         }
 
-        // Normalize the per-vertex seed pointers (`vertices[v].outgoing_halfedge`). Stale
-        // seeds pointing at removed halfedges make ring traversals (`one_ring`, faces, ...)
-        // yield dead ids, which panics callers that index them. Only replace the seed when
-        // it is dead, to keep ring iteration order stable in the common case.
-        //
-        // A boundary outgoing halfedge wins over the stored seed: ring walks rotate via
-        // `twin.next` and stop at the first boundary halfedge, so on a boundary vertex
-        // only a boundary seed lets them see the whole fan (and `Vertex::is_boundary`
-        // only looks at the seed). Interior vertices have no boundary halfedge, and
-        // boundary vertices that already have a boundary seed keep it.
+        self.normalize_seeds();
+    }
+
+    /// Normalizes every vertex's seed pointer (`vertices[v].outgoing_halfedge`) without
+    /// rebuilding the outgoing lists.
+    ///
+    /// [`Self::rebuild_outgoing_halfedges`] does two jobs, and only one of them needs a
+    /// whole-mesh pass: the lists are maintained incrementally by every removal, while the
+    /// seeds are not. A seed is a raw pointer into the halfedge slotmap, so removing a
+    /// halfedge anywhere leaves the seed of the vertex it started at dangling - at a vertex
+    /// whose own star need not have changed - and re-pairing a twin moves a halfedge's start
+    /// to another vertex, silently re-pointing that seed. Only a pass over every vertex finds
+    /// both, which is why an op that repairs just the stars it worked on is not equivalent.
+    ///
+    /// Not a drop-in replacement for [`Self::rebuild_outgoing_halfedges`] in every path: the
+    /// lists the rebuild also produces never differ from the incrementally maintained ones in
+    /// *content* (measured - only removals make them differ, and those maintain them), but they
+    /// do differ in *order*, and an order-sensitive consumer (the weld's merge sequence follows
+    /// `outgoing_halfedges` order) sees that. It is the cheaper of the two when only the seeds
+    /// matter.
+    ///
+    /// Stale seeds pointing at removed halfedges make ring traversals (`one_ring`, faces, ...)
+    /// yield dead ids, which panics callers that index them. Only replace the seed when it is
+    /// dead, to keep ring iteration order stable in the common case.
+    ///
+    /// A boundary outgoing halfedge wins over the stored seed: ring walks rotate via
+    /// `twin.next` and stop at the first boundary halfedge, so on a boundary vertex only a
+    /// boundary seed lets them see the whole fan (and `Vertex::is_boundary` only looks at the
+    /// seed). Interior vertices have no boundary halfedge, and boundary vertices that already
+    /// have a boundary seed keep it.
+    pub fn normalize_seeds(&mut self) {
         for (v_id, vertex) in &mut self.vertices {
             let list = self.outgoing_halfedges.get(v_id);
             let stored_seed = vertex.outgoing_halfedge;

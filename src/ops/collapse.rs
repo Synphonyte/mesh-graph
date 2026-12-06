@@ -475,6 +475,23 @@ impl MeshGraph {
             }
         }
 
+        // Not `seed_boundary_around` over the stars this run rebuilt, which is what
+        // `collapse_edge` does for a single collapse, and not `normalize_seeds` either: this is
+        // 5x cheaper on a pass that collapses nothing (1.15 ms -> 0.23 ms at 58,016 halfedges,
+        // the steady state of a brush stroke) and makes no difference on a heavy one, but both
+        // are a different function from this one.
+        //
+        // The seeds are only half of it: a seed is a raw pointer into the halfedge slotmap, so
+        // removing a halfedge anywhere - or re-pairing a twin, which moves a halfedge's start
+        // vertex - leaves the seed of a vertex dangling far outside the run. Only a pass over
+        // every vertex finds those. `normalize_seeds` does exactly that with the same choices,
+        // and it is still not equivalent, because the rebuild *also* re-orders every vertex's
+        // outgoing list into slotmap order: measured on this fixture the lists never differ in
+        // content, but ~800 of 1100 vertices differ in order per pass, and the weld's merge
+        // sequence follows that order. With either cheaper version one of the 1188 swept cells
+        // of `weld_order_sweep_stays_watertight` (seed 1, n=8, gap=0.1) ends with a hole rim.
+        // Dropping this pass needs the weld to not depend on the list order, not a better
+        // repair.
         self.rebuild_outgoing_halfedges();
 
         // The collapse can leave a closed region one or two faces short of
@@ -1183,8 +1200,18 @@ impl MeshGraph {
         // reference to them, no re-pairing needed.
         #[cfg(feature = "instrumentation")]
         self.probe_live_face_removal(&[halfedge_id, twin_id], "collapse_own");
+        // Both starts are read before either goes: a start is derived from the twin, so it
+        // is unknowable once one half is gone.
+        let collapsed_starts = [halfedge_id, twin_id].map(|he_id| {
+            self.halfedges
+                .get(he_id)
+                .and_then(|he| he.start_vertex(self))
+        });
         self.halfedges.remove(halfedge_id);
         self.halfedges.remove(twin_id);
+        for start_v_id in collapsed_starts.into_iter().flatten() {
+            self.repair_seed_after_removal(start_v_id);
+        }
 
         // The end vertex is absorbed into the start vertex. Every surviving halfedge that
         // still points at the end vertex must be re-pointed at the start vertex, and the end
@@ -1420,6 +1447,8 @@ impl MeshGraph {
         self.halfedges.remove(prev_he_id);
         self.remove_outgoing_halfedge(next_he_derived_start, next_he_id);
         self.remove_outgoing_halfedge(prev_he_derived_start, prev_he_id);
+        self.repair_seed_after_removal(next_he_derived_start);
+        self.repair_seed_after_removal(prev_he_derived_start);
 
         if let Some(face) = self.faces.remove(face_id) {
             self.forget_face_index(face.index);

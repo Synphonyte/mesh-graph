@@ -133,6 +133,13 @@ impl MeshGraph {
             self.halfedges.remove(*he_id);
         }
 
+        // The seeds of the vertices at those halfedges were re-pointed above, but the entry
+        // picked there can name a halfedge of the batch that was still live at the time, or
+        // an interior one on a vertex this removal just put on the border.
+        for start_v_id in touched_start_vertices.iter().copied() {
+            self.repair_seed_after_removal(start_v_id);
+        }
+
         // already checked at the start of the function
         self.forget_face_index(self.faces[face_id].index);
         self.faces.remove(face_id);
@@ -263,7 +270,8 @@ impl MeshGraph {
     /// remove it before its operation terminates (flap cleanup does both below).
     pub fn remove_only_halfedge(&mut self, he_id: HalfedgeId) {
         if let Some(he) = self.halfedges.get(he_id) {
-            if let Some(start_v_id) = he.start_vertex(self)
+            let start_v_id = he.start_vertex(self);
+            if let Some(start_v_id) = start_v_id
                 && let Some(hes) = self.outgoing_halfedges.get_mut(start_v_id)
             {
                 hes.retain(|out_he_id| *out_he_id != he_id);
@@ -272,17 +280,25 @@ impl MeshGraph {
             #[cfg(feature = "instrumentation")]
             self.probe_live_face_removal(&[he_id], "remove_only_halfedge");
             self.halfedges.remove(he_id);
+
+            // The vertex that may have named it as its seed; see the helper's docs.
+            if let Some(start_v_id) = start_v_id {
+                self.repair_seed_after_removal(start_v_id);
+            }
         }
     }
 
     pub fn remove_only_halfedge_and_twin(&mut self, he_id: HalfedgeId) {
         if let Some(he) = self.halfedges.get(he_id) {
-            if let Some(start_v_id) = he.start_vertex(self)
+            let start_v_id = he.start_vertex(self);
+            if let Some(start_v_id) = start_v_id
                 && let Some(hes) = self.outgoing_halfedges.get_mut(start_v_id)
             {
                 hes.retain(|out_he_id| *out_he_id != he_id);
             }
 
+            // Captured before the twin goes: its start is `he.end_vertex`, and the removal
+            // below reseeds it.
             if let Some(twin_he_id) = he.twin {
                 self.remove_only_halfedge(twin_he_id);
             }
@@ -292,6 +308,10 @@ impl MeshGraph {
             #[cfg(feature = "instrumentation")]
             self.probe_live_face_removal(&[he_id], "remove_only_halfedge_and_twin");
             self.halfedges.remove(he_id);
+
+            if let Some(start_v_id) = start_v_id {
+                self.repair_seed_after_removal(start_v_id);
+            }
         }
     }
 }
@@ -304,6 +324,51 @@ mod tests {
         utils::{build_grid, extend_with, get_tracing_subscriber},
         *,
     };
+
+    /// Removing a halfedge must not leave the seed of the vertex it started at dangling: the
+    /// seed is a raw pointer into the halfedge slotmap, and only that vertex can have named
+    /// it, so the removal is where it has to be repaired.
+    #[test]
+    fn removing_a_halfedge_repairs_the_seed_that_named_it() {
+        let mut mesh = MeshGraph::new();
+        mesh.add_face_from_positions(
+            vec3(0.0, 0.0, 0.0),
+            vec3(1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+        );
+        mesh.rebuild_outgoing_halfedges();
+
+        // A triangle corner has two outgoing halfedges, so after removing the one it is
+        // seeded with there is still a live one to fall back to.
+        let (v_id, seeded) = mesh
+            .vertices
+            .iter()
+            .find_map(|(v_id, v)| {
+                let out = mesh.outgoing_halfedges.get(v_id)?;
+                let seed = v.outgoing_halfedge?;
+                (out.len() >= 2).then_some((v_id, seed))
+            })
+            .expect("a corner with two outgoing halfedges");
+
+        mesh.remove_only_halfedge(seeded);
+
+        let seed = mesh.vertices[v_id].outgoing_halfedge;
+        assert_ne!(
+            seed,
+            Some(seeded),
+            "the seed still names the removed halfedge"
+        );
+        let seed = seed.expect("the vertex still has a live outgoing halfedge");
+        assert!(
+            mesh.halfedges.contains_key(seed),
+            "the repaired seed {seed:?} is dead"
+        );
+        assert_eq!(
+            mesh.halfedges[seed].start_vertex(&mesh),
+            Some(v_id),
+            "the repaired seed does not start at the vertex"
+        );
+    }
 
     /// A face of `mesh` none of whose edges lie on the boundary.
     fn interior_face(mesh: &MeshGraph) -> FaceId {
