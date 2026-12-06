@@ -21,7 +21,7 @@ pub use zip_coincident::ZipCoincident;
 
 use ordered_float::OrderedFloat;
 
-use crate::{HalfedgeId, MeshGraph, Selection, SelectionEdit};
+use crate::{Halfedge, HalfedgeId, MeshGraph, Selection, SelectionEdit};
 
 /// The outcome of [`MeshGraph::collapse_until_edges_above_min_length`] and
 /// [`MeshGraph::subdivide_until_edges_below_max_length`].
@@ -319,6 +319,23 @@ impl PendingEdges {
     }
 }
 
+/// The squared length of the edge `he` / `twin` names, given the twin so only the two
+/// `positions` lookups are left.
+///
+/// Same answer as [`Halfedge::length_squared`], including its fallback: a halfedge whose
+/// endpoints have no position cannot be measured and counts as zero length.
+fn edge_len_sqr(mesh_graph: &MeshGraph, he: &Halfedge, twin: &Halfedge, he_id: HalfedgeId) -> f32 {
+    let (Some(start), Some(end)) = (
+        mesh_graph.positions.get(twin.end_vertex),
+        mesh_graph.positions.get(he.end_vertex),
+    ) else {
+        tracing::error!("Halfedge {he_id:?} has an endpoint without a position");
+        return 0.0;
+    };
+
+    start.distance_squared(*end)
+}
+
 impl MeshGraph {
     /// One entry per undirected edge whose squared length satisfies `predicate`,
     /// keyed by the canonical halfedge `min(he, twin)`.
@@ -334,12 +351,20 @@ impl MeshGraph {
                 continue;
             };
 
-            let id = he_id.min(twin_id);
-
-            if halfedges_map.contains_key(&id) {
+            // Both halves of an edge answer to the same key, so only one of them may
+            // measure it. Reading that off the twin's own pointer saves the hash lookup the
+            // map used to answer it with, and this scan runs once per cleanup pass. A
+            // half-broken pair - one half live, the other's link gone - is still an edge
+            // and is still measured from the half that has the pointer.
+            let Some(twin) = self.halfedges.get(twin_id) else {
+                tracing::error!("Twin {twin_id:?} of {he_id:?} not found");
+                continue;
+            };
+            if he_id > twin_id && twin.twin == Some(he_id) {
                 continue;
             }
-            let len_sqr = he.length_squared(self);
+            let id = he_id.min(twin_id);
+            let len_sqr = edge_len_sqr(self, he, twin, he_id);
 
             if predicate(len_sqr) {
                 halfedges_map.insert(id, len_sqr);
@@ -372,12 +397,17 @@ impl MeshGraph {
                 continue;
             };
 
+            // `scope` holds both directions, so the other half of an edge can be in it
+            // too; see `halfedges_map`.
             let id = he_id.min(twin_id);
-
             if halfedges_map.contains_key(&id) {
                 continue;
             }
-            let len_sqr = he.length_squared(self);
+            let Some(twin) = self.halfedges.get(twin_id) else {
+                tracing::error!("Twin {twin_id:?} of {he_id:?} not found");
+                continue;
+            };
+            let len_sqr = edge_len_sqr(self, he, twin, he_id);
 
             if predicate(len_sqr) {
                 halfedges_map.insert(id, len_sqr);

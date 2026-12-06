@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selected halfedge and every face a selected vertex is a corner of. A halfedge covers
   the face it belongs to, not its twin's, so resolving a face to its halfedges and back
   does not grow the selection.
+- The pending-edge scan behind `collapse_until_edges_above_min_length` and
+  `subdivide_until_edges_below_max_length` is about 1.4x faster: it decides which half
+  of an edge to measure from the twin's own pointer instead of asking the map whether
+  the key is already there, and finds both endpoints with the ids it already has. A
+  half-broken pair, one half live and the other's twin link gone, is still measured
+  from the half that has the pointer. Measured from freestyle-sculpt: the scan's share
+  of a 122,880-halfedge weld drops 4.3% -> 3.0%, and of 60 brush strokes on a
+  58,230-halfedge sphere 12.9% -> 9.6%
 - `project_local_point_and_get_location` decides which side of the surface a point is
   on from the vertex normals interpolated at the projection, not from one corner's
   normal. A single corner can point to the other side of the face near a sharp corner
