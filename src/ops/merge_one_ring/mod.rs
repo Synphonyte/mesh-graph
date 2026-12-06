@@ -625,18 +625,22 @@ impl MeshGraph {
         region: &[VertexId],
         boundary_before: &HashSet<HalfedgeId>,
     ) -> Vec<VertexId> {
+        // The lowest id rather than the first in the list: the raw list is in the order the
+        // halfedges happen to have been added, and a merge's later choices must not depend on
+        // that history (see `remove_vertex_faces`).
         let opened_out = |v: VertexId| {
             self.outgoing_halfedges
                 .get(v)?
                 .iter()
                 .copied()
-                .find(|he_id| {
+                .filter(|he_id| {
                     !boundary_before.contains(he_id)
                         && self
                             .halfedges
                             .get(*he_id)
                             .is_some_and(|he| he.is_boundary())
                 })
+                .min()
         };
 
         let mut vertices = vec![];
@@ -1163,8 +1167,12 @@ impl MeshGraph {
                 let Some(out_he_ids) = self.outgoing_halfedges.get(region[idx]) else {
                     continue;
                 };
-                for he_id in out_he_ids {
-                    if let Some(he) = self.halfedges.get(*he_id)
+                // In id order, for the same reason as `remove_vertex_faces`: the region's
+                // order decides which star opens which rim.
+                let mut ordered = out_he_ids.clone();
+                ordered.sort_unstable();
+                for he_id in ordered {
+                    if let Some(he) = self.halfedges.get(he_id)
                         && seen.insert(he.end_vertex)
                     {
                         region.push(he.end_vertex);
@@ -1200,6 +1208,11 @@ impl MeshGraph {
                 face_ids.push(face_id);
             }
         }
+
+        // By id, not by the order the star's list happens to hold them: the removals free
+        // faces, halfedges and slots in this order, so a list order that depends on the
+        // op's history would make the result depend on it too.
+        face_ids.sort_unstable();
 
         self.remove_faces(&face_ids, result);
 

@@ -475,24 +475,23 @@ impl MeshGraph {
             }
         }
 
-        // Not `seed_boundary_around` over the stars this run rebuilt, which is what
-        // `collapse_edge` does for a single collapse, and not `normalize_seeds` either: this is
-        // 5x cheaper on a pass that collapses nothing (1.15 ms -> 0.23 ms at 58,016 halfedges,
-        // the steady state of a brush stroke) and makes no difference on a heavy one, but both
-        // are a different function from this one.
+        // Only the seeds. The outgoing lists are maintained incrementally by every removal
+        // (`repair_seed_after_removal`), so rebuilding them here cost 5x the rest of the pass
+        // for nothing: 1.15 ms -> 0.19 ms on a converged pass at 58,016 halfedges, which is the
+        // steady state of a brush stroke.
         //
-        // The seeds are only half of it: a seed is a raw pointer into the halfedge slotmap, so
-        // removing a halfedge anywhere - or re-pairing a twin, which moves a halfedge's start
-        // vertex - leaves the seed of a vertex dangling far outside the run. Only a pass over
-        // every vertex finds those. `normalize_seeds` does exactly that with the same choices,
-        // and it is still not equivalent, because the rebuild *also* re-orders every vertex's
-        // outgoing list into slotmap order: measured on this fixture the lists never differ in
-        // content, but ~800 of 1100 vertices differ in order per pass, and the weld's merge
-        // sequence follows that order. With either cheaper version one of the 1188 swept cells
-        // of `weld_order_sweep_stays_watertight` (seed 1, n=8, gap=0.1) ends with a hole rim.
-        // Dropping this pass needs the weld to not depend on the list order, not a better
-        // repair.
-        self.rebuild_outgoing_halfedges();
+        // That was unsafe until the merge stopped reading list order positionally. This pass
+        // also re-imposed a canonical order on every vertex's outgoing list, and the merge took
+        // the first entry that fit in three places (the opened loop half, the region
+        // breadth-first order, the face-removal batch), so a list left in
+        // op-history order changed the weld: one of the 1188 swept cells of
+        // `weld_order_sweep_stays_watertight` ended with a hole rim. Those sites choose by id
+        // now, and `test_merge_one_ring_shape_is_independent_of_outgoing_list_order` holds it.
+        //
+        // The seeds are still whole-mesh: a seed is a raw pointer into the halfedge slotmap,
+        // and removing or re-pairing a halfedge anywhere can leave one dangling at a vertex
+        // whose own star never changed.
+        self.normalize_seeds();
 
         // The collapse can leave a closed region one or two faces short of
         // watertight: a twin-side face removal + the neighborhood cleanup consume

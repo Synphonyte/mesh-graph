@@ -2283,6 +2283,92 @@ fn merge_lens_region_into(mesh: MeshGraph, reconstruct_seam: bool) -> (MeshGraph
     (mesh_graph, vertex_ids)
 }
 
+/// A merge's *shape* must not depend on the order of a vertex's raw outgoing-halfedge
+/// list.
+///
+/// That list is in the order the halfedges happened to be added, which follows the op
+/// history rather than the mesh, and [`MeshGraph::rebuild_outgoing_halfedges`] used to
+/// re-impose a canonical order. Anything that reads the list *positionally* - taking the
+/// first entry that satisfies a condition, or draining it into a removal batch - made the
+/// merge depend on that history. Rotating every list before the op must not change what
+/// the merge produces.
+///
+/// What this does *not* pin is vertex identity: which of two equivalent fans keeps the
+/// original id still follows the list (see `split_disconnected_neighborhoods`), and
+/// ordering that by id was measured to leave an extra four rim halfedges unconsumed in
+/// `test_rim_taxonomy_baseline`'s captured case. So the check is on the geometry the merge
+/// settles on, not on the ids it hands out.
+#[test]
+fn test_merge_one_ring_shape_is_independent_of_outgoing_list_order() {
+    const ROTATIONS: u32 = 8;
+
+    get_tracing_subscriber();
+
+    for reconstruct_seam in [false, true] {
+        let mut outcomes = std::collections::BTreeSet::<(usize, usize, usize, String)>::new();
+
+        for rotation in 0..ROTATIONS {
+            let (mut mesh_graph, vertex_ids) =
+                build_lens_region_into(MeshGraph::new(), reconstruct_seam);
+
+            // Rotate each vertex's list by its own offset, so no two vertices move
+            // together and the seeds are re-picked from the rotated lists.
+            let mut keys: Vec<VertexId> = mesh_graph.outgoing_halfedges.keys().collect();
+            keys.sort_unstable();
+            for (idx, v_id) in keys.iter().enumerate() {
+                if let Some(list) = mesh_graph.outgoing_halfedges.get_mut(*v_id)
+                    && !list.is_empty()
+                {
+                    let offset = (rotation as usize + idx) % list.len();
+                    list.rotate_left(offset);
+                }
+            }
+            mesh_graph.normalize_seeds();
+
+            let mut marked_halfedges: HashSet<HalfedgeId> = HashSet::default();
+            let mut marked_vertices: HashSet<VertexId> = HashSet::default();
+            marked_vertices.insert(vertex_ids[9]);
+            mesh_graph.merge_vertices_one_rings(
+                vertex_ids[LENS_MERGE_V1],
+                vertex_ids[LENS_MERGE_V2],
+                LENS_FLIP_THRESHOLD_SQR,
+                &mut marked_halfedges,
+                &mut marked_vertices,
+            );
+
+            // The structure, without the ids.
+            let wires = mesh_graph
+                .halfedges
+                .iter()
+                .filter(|(_, he)| {
+                    he.face.is_none()
+                        && he
+                            .twin
+                            .and_then(|t| mesh_graph.halfedges.get(t))
+                            .is_some_and(|t| t.face.is_none())
+                })
+                .count();
+            outcomes.insert((
+                mesh_graph.faces.len(),
+                mesh_graph.halfedges.len(),
+                mesh_graph.vertices.len(),
+                format!(
+                    "boundary {} wire {wires}",
+                    boundary_edges(&mesh_graph).len()
+                ),
+            ));
+        }
+
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "the lens merge depends on the outgoing-list order (reconstructed seam: \
+             {reconstruct_seam}): {ROTATIONS} rotations produced {} different shapes: {outcomes:?}",
+            outcomes.len(),
+        );
+    }
+}
+
 /// A lens merge must not open a hole.
 ///
 /// The short segment of the lens is one step on each ring (here 358 -> 1217
