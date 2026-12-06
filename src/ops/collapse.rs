@@ -14,14 +14,15 @@ pub(crate) fn edge_key(a: VertexId, b: VertexId) -> (VertexId, VertexId) {
     if a < b { (a, b) } else { (b, a) }
 }
 
-/// The vertex renames an op makes, so a vertex-pair snapshot taken at its start can still be
-/// compared against the mesh at its end.
+/// The vertex renames one collapse step makes, so the boundary it found can still be compared
+/// against the mesh it leaves.
 ///
-/// The "opened" tests of the hole closers compare edges by vertex pair against such a
-/// snapshot. An op that merges two vertices, or splits one, gives the old edges at those
-/// vertices pairs the snapshot has never seen: they look newly opened and can be sealed. The
-/// renames are recorded as they happen - cheaply, touching only the vertices involved - and
-/// applied to the snapshot once, when a closer needs it ([`Self::resolve`]).
+/// The "was this edge boundary before?" side of the opened bookkeeping is keyed by vertex pair.
+/// A collapse absorbs one endpoint into the other and the cleanup can split a vertex off the
+/// survivor, both of which give the old edges at those vertices pairs they had never been under:
+/// they would look newly opened, and the closer may then seal a border that was meant to be open.
+/// The renames are recorded as the step happens - cheaply, touching only the vertices involved -
+/// and applied to that step's pairs ([`Self::resolve`]).
 #[derive(Default)]
 pub(crate) struct VertexRenames {
     /// Live vertex -> the snapshot vertices it now stands for. Only vertices a rename touched
@@ -115,22 +116,6 @@ fn push_missing(origins: &mut Vec<VertexId>, v_ids: Vec<VertexId>) {
     }
 }
 
-/// Which edges were already a border when an op started, for the hole closers: a closer
-/// only ever closes boundary that is not one of these, so it never seals a border the op
-/// found open.
-pub(crate) trait BoundaryAtEntry {
-    /// Whether the edge between `a` and `b` was a border at entry, or is one the snapshot
-    /// does not cover - which a closer must leave alone just the same.
-    fn was_boundary(&self, a: VertexId, b: VertexId) -> bool;
-}
-
-/// A whole-mesh snapshot, keyed by [`edge_key`]: it covers every edge.
-impl BoundaryAtEntry for HashSet<(VertexId, VertexId)> {
-    fn was_boundary(&self, a: VertexId, b: VertexId) -> bool {
-        self.contains(&edge_key(a, b))
-    }
-}
-
 /// What one run of [`MeshGraph::close_collapse_boundary_loops`] did.
 #[derive(Default)]
 struct CollapseCloserPass {
@@ -215,22 +200,23 @@ impl MeshGraph {
         };
         let mut halfedges_to_collapse = PendingEdges::new(pending, PendingOrder::ShortestFirst);
 
-        // The boundary as the op found it, keyed by *edge* rather than by halfedge id:
-        // the collapse and its cleanup rebuild halfedges, so an id recorded here can
-        // name an edge that still exists under a new id. Only loops this op opened may
-        // be closed - an edge that was already boundary belongs to a border that is
-        // meant to be open (or, in a captured replay, to the cut's rim) - so this is
-        // what keeps the closer from sealing one. Filled on the first collapse: with
-        // nothing to collapse the mesh cannot change, and the scan would be waste.
-        let mut boundary_before: Option<HashSet<(VertexId, VertexId)>> = None;
-        // The wire edges as the op found them. A wire can also *form* on an edge that was
-        // already boundary on one side (the collapse takes the face off the other), and
-        // such an edge is not one the op "opened", so the boundary set above does not
-        // describe it: the wire has to be compared against its own snapshot.
-        let mut wire_before: HashSet<(VertexId, VertexId)> = HashSet::default();
-        // The vertex merges and splits the collapses make, applied to both snapshots once
-        // the loop is done (see `VertexRenames`).
-        let mut renames = VertexRenames::default();
+        // The boundary halves and wire halves this run opened, kept by halfedge id.
+        //
+        // Only loops this op opened may be closed - an edge that was already boundary belongs
+        // to a border that is meant to be open (or, in a captured replay, to the cut's rim) -
+        // so the closer needs to know which boundary is this op's. A *pair* key cannot answer
+        // that for the whole run: the collapse absorbs the end vertex into the start, the
+        // cleanup splits vertices off it, and both rewrite the pairs while leaving halfedge
+        // ids alone. So the run accumulates ids instead, filled per collapse from the region
+        // that collapse could touch (a face removal can only make an edge of a face around
+        // one of the two endpoints boundary) and compared there against the same region as it
+        // was before that collapse. Ids only die on removal, and every read below checks
+        // liveness and `is_boundary`, so stale entries are harmless.
+        let mut opened: HashSet<HalfedgeId> = HashSet::default();
+        // The same for wires: an edge whose *both* halves are face-less. It forms where a
+        // twin-side face removal and a neighbouring one meet, which is also inside the
+        // region, so it is detected the same way.
+        let mut opened_wires: HashSet<HalfedgeId> = HashSet::default();
 
         // Edges popped as shortest-pending but rejected by `can_collapse_edge_inner`.
         // They stay pending, because a later collapse can make them collapsible, but
@@ -339,10 +325,14 @@ impl MeshGraph {
                 EdgeLengthCleanup::Stalled
             );
 
-            if boundary_before.is_none() {
-                boundary_before = Some(self.boundary_edge_pairs());
-                wire_before = self.wire_edge_pairs();
-            }
+            // The boundary this collapse can change, as it is *before* it runs: the face-less
+            // halves around the two endpoints. A face removal can only make an edge of a
+            // removed face boundary, every face the collapse removes is incident to one of the
+            // endpoints, and the cleanup only touches the survivor - so this region is complete
+            // and it is a handful of faces.
+            let before_halves = self.boundary_halves_around(&[min_start_v_id, min_end_v_id]);
+            let before_pairs = self.boundary_pairs_of(&before_halves);
+            let before_wires = self.wire_pairs_of(&before_halves);
 
             let collapse_edge_result = self.collapse_edge_inner(
                 min_he_id,
@@ -352,10 +342,11 @@ impl MeshGraph {
                 min_center,
             );
 
-            // Carry the snapshots through the renames this collapse made, or the old border
-            // edges at the renamed vertices look newly opened. The end vertex is absorbed
-            // into the start vertex; the neighborhood cleanup then runs on the start vertex
-            // only, so every vertex it splits off descends from it.
+            // The end vertex is absorbed into the start vertex and the cleanup splits vertices
+            // off the survivor, so the "before" pairs are carried through this one step's
+            // renames before they are compared (a split inherits conservatively, which can only
+            // leave a hole open, never seal a border).
+            let mut step_renames = VertexRenames::default();
             if collapse_edge_result
                 .removed_vertices
                 .contains(&min_end_v_id)
@@ -363,11 +354,25 @@ impl MeshGraph {
                     .removed_vertices
                     .contains(&min_start_v_id)
             {
-                renames.absorb(min_end_v_id, min_start_v_id);
+                step_renames.absorb(min_end_v_id, min_start_v_id);
             }
             for &added_v_id in &collapse_edge_result.added_vertices {
-                renames.split(min_start_v_id, added_v_id);
+                step_renames.split(min_start_v_id, added_v_id);
             }
+            let before_pairs = step_renames.resolve(&before_pairs);
+            let before_wires = step_renames.resolve(&before_wires);
+
+            // Whatever is boundary around the survivor now and was not before is this op's:
+            // record the halves themselves, so later steps can rename vertices freely.
+            let mut after_centers = vec![min_start_v_id];
+            after_centers.extend(collapse_edge_result.added_vertices.iter().copied());
+            self.record_opened_around(
+                &after_centers,
+                &before_pairs,
+                &before_wires,
+                &mut opened,
+                &mut opened_wires,
+            );
 
             let vertex_neighborhoods_to_check = if collapse_edge_result.added_vertices.is_empty() {
                 if collapse_edge_result.removed_halfedges.is_empty() {
@@ -508,10 +513,7 @@ impl MeshGraph {
         // boundary whose endpoints were never touched).
         let mut closed_over_a_short_edge = false;
 
-        if let Some(boundary_before) = &boundary_before {
-            let boundary_before = &renames.resolve(boundary_before);
-            let wire_before = &renames.resolve(&wire_before);
-
+        if !opened.is_empty() || !opened_wires.is_empty() {
             // A collapse can also leave a *wire* edge: both of its halves face-less, where
             // a twin-side face removal and a neighbouring one met on the same edge. It
             // carries no surface, and while it is there the boundary walk cannot pass the
@@ -519,29 +521,25 @@ impl MeshGraph {
             // halfedge, which ends the walk. Dropping it is part of closing, not a separate
             // cleanup, so the two alternate.
             loop {
-                let candidates = self.opened_boundary_vertices(boundary_before);
+                let candidates = self.opened_boundary_vertices(&opened);
+                // The closer's own removals (a lone triangle) can open boundary too, and the
+                // next pass has to see it as the op's. Its region is the candidates' faces.
+                let before_halves = self.boundary_halves_around(&candidates);
+                let before_pairs = self.boundary_pairs_of(&before_halves);
+                let before_wires = self.wire_pairs_of(&before_halves);
 
-                // Wires this op made - including the ones on edges that were already
-                // boundary on one side, which `candidates` does not reach.
-                let mut wire_candidates = candidates.clone();
-                let mut in_wire_candidates: HashSet<VertexId> =
-                    wire_candidates.iter().copied().collect();
-                let mut new_wires: Vec<(VertexId, VertexId)> = self
-                    .wire_edge_pairs()
-                    .into_iter()
-                    .filter(|pair| !wire_before.contains(pair))
+                let mut wires: Vec<HalfedgeId> = opened_wires
+                    .iter()
+                    .copied()
+                    .filter(|he_id| {
+                        self.halfedges
+                            .get(*he_id)
+                            .is_some_and(|he| he.is_wire_edge(self))
+                    })
                     .collect();
-                // Out of a hash set; the removal order decides which slots are freed first.
-                new_wires.sort_unstable();
-                for (a, b) in new_wires {
-                    for v_id in [a, b] {
-                        if in_wire_candidates.insert(v_id) {
-                            wire_candidates.push(v_id);
-                        }
-                    }
-                }
+                wires.sort_unstable();
 
-                let removed_wires = self.remove_wire_edges(&wire_candidates);
+                let removed_wires = self.remove_wire_edges(&wires);
 
                 for he_id in &removed_wires {
                     halfedges_to_collapse.remove(he_id);
@@ -549,7 +547,8 @@ impl MeshGraph {
 
                 let pass = self.close_collapse_boundary_loops(
                     &candidates,
-                    boundary_before,
+                    &mut opened,
+                    &mut opened_wires,
                     min_length_squared,
                 );
                 closed_over_a_short_edge |= pass.left_short_edge;
@@ -557,6 +556,14 @@ impl MeshGraph {
                 for he_id in &pass.removed_halfedges {
                     halfedges_to_collapse.remove(he_id);
                 }
+
+                self.record_opened_around(
+                    &candidates,
+                    &before_pairs,
+                    &before_wires,
+                    &mut opened,
+                    &mut opened_wires,
+                );
 
                 // Every step shrinks the boundary (a dropped wire, a closing face, a removed
                 // lone triangle), so this terminates: it stops as soon as a pass changed
@@ -601,16 +608,14 @@ impl MeshGraph {
     /// typically, six or seven for the weld's small-gap openings - so the region
     /// is some faces short of watertight.
     ///
-    /// Any loop length is closed, but only loops made entirely of edges this op
-    /// opened: the walk follows edges absent from `boundary_before` (keyed by vertex
-    /// pair, so an edge re-created under a new halfedge id still counts as old), a
-    /// vertex with no opened outgoing boundary ends it, and one with several is a
-    /// pinch where the lowest id is taken. A border that is meant to be open is
+    /// Any loop length is closed, but only loops made entirely of halves this op opened
+    /// (`opened`): a vertex with no opened outgoing boundary ends the walk, and one with
+    /// several is a pinch where the lowest id is taken. A border that is meant to be open is
     /// therefore never sealed by accident. Each face comes from
     /// [`Self::close_loop_with_fan`], which skips cuts that would fold a non-convex loop.
     ///
-    /// `candidates` is [`Self::opened_boundary_vertices`] of `boundary_before`: the walk
-    /// starts from those, and a hole the op opened always touches one of them.
+    /// `candidates` is [`Self::opened_boundary_vertices`] of `opened`: the walk starts from
+    /// those, and a hole the op opened always touches one of them.
     ///
     /// A three-halfedge loop around a lone triangle is not closed but emptied: the triangle
     /// is removed (see [`Self::lone_face_behind`]).
@@ -622,7 +627,8 @@ impl MeshGraph {
     fn close_collapse_boundary_loops(
         &mut self,
         candidates: &[VertexId],
-        boundary_before: &HashSet<(VertexId, VertexId)>,
+        opened: &mut HashSet<HalfedgeId>,
+        opened_wires: &mut HashSet<HalfedgeId>,
         min_length_squared: f32,
     ) -> CollapseCloserPass {
         let mut pass = CollapseCloserPass::default();
@@ -643,12 +649,25 @@ impl MeshGraph {
                 // Every halfedge of the loop it returns is one this op opened (see
                 // `boundary_loop_from`), so a border that was already there can only be
                 // touched by the loop, never closed over.
-                let Some(loop_hes) = self.boundary_loop_from(start_v, boundary_before) else {
+                let Some(loop_hes) = self.boundary_loop_from(start_v, opened) else {
                     continue;
                 };
 
                 if let Some(face_id) = self.lone_face_behind(&loop_hes) {
+                    // Emptying a lone triangle opens boundary on the twins of its members.
+                    let touched = self.face_members(face_id);
+                    let centers = self.corners_of(&touched);
+                    let before_halves = self.boundary_halves_around(&centers);
+                    let before = self.boundary_pairs_of(&before_halves);
+                    let before_wires = self.wire_pairs_of(&before_halves);
                     let (_, removed_halfedges) = self.remove_face(face_id);
+                    self.record_opened_around(
+                        &centers,
+                        &before,
+                        &before_wires,
+                        opened,
+                        opened_wires,
+                    );
                     pass.removed_halfedges.extend(removed_halfedges);
                     pass.progressed = true;
                     progressed = true;
@@ -659,9 +678,16 @@ impl MeshGraph {
                 // cuts the diagonal the rest of the loop folds around. Three halfedges close
                 // outright; more leave the remainder for the next sweep - and the corner
                 // rotates when the canonical cut cannot be made.
+                // The fan's diagonal is a new edge, and its far half is boundary the next
+                // sweep has to be able to follow.
+                let centers = self.corners_of(&loop_hes);
+                let before_halves = self.boundary_halves_around(&centers);
+                let before = self.boundary_pairs_of(&before_halves);
+                let before_wires = self.wire_pairs_of(&before_halves);
                 let Some(added) = self.close_loop_with_fan(&loop_hes) else {
                     continue;
                 };
+                self.record_opened_around(&centers, &before, &before_wires, opened, opened_wires);
 
                 closed += 1;
                 pass.progressed = true;
@@ -700,26 +726,27 @@ impl MeshGraph {
     /// cannot be closed until the wire is gone, which is why the caller alternates this
     /// with the closer.
     ///
-    /// Returns the wire halfedges it found leaving a candidate, all of them removed along with
-    /// their twins: both halves of a wire when both of its ends are candidates, one otherwise.
-    fn remove_wire_edges(&mut self, candidates: &[VertexId]) -> Vec<HalfedgeId> {
+    /// Removes the wire halves in `wires`, each along with its twin (a no-op when both halves
+    /// are listed), and returns them.
+    ///
+    /// The list is the set of wires this run opened, recorded where they formed - not a scan
+    /// and not a snapshot comparison.
+    fn remove_wire_edges(&mut self, wire_halves: &[HalfedgeId]) -> Vec<HalfedgeId> {
+        // Both halves of every wire, deduped: a wire listed by either half removes both, and
+        // the caller wants every id that went.
         let mut wires: Vec<HalfedgeId> = Vec::new();
-
-        for &v_id in candidates {
-            let Some(out_hes) = self.outgoing_halfedges.get(v_id) else {
+        for &he_id in wire_halves {
+            let Some(he) = self.halfedges.get(he_id) else {
                 continue;
             };
-
-            for he_id in out_hes {
-                // When both ends are candidates, the twin reports the same edge, and
-                // removing it again below is a no-op.
-                if self
-                    .halfedges
-                    .get(*he_id)
-                    .is_some_and(|he| he.is_wire_edge(self))
-                {
-                    wires.push(*he_id);
-                }
+            let twin_id = he.twin;
+            if !wires.contains(&he_id) {
+                wires.push(he_id);
+            }
+            if let Some(twin_id) = twin_id
+                && !wires.contains(&twin_id)
+            {
+                wires.push(twin_id);
             }
         }
 
@@ -774,9 +801,9 @@ impl MeshGraph {
     pub(crate) fn boundary_loop_from(
         &self,
         start_v: VertexId,
-        boundary_before: &(impl BoundaryAtEntry + ?Sized),
+        opened: &HashSet<HalfedgeId>,
     ) -> Option<Vec<HalfedgeId>> {
-        let mut he_id = self.sole_new_boundary_out(start_v, boundary_before)?;
+        let mut he_id = self.sole_new_boundary_out(start_v, opened)?;
         let mut loop_hes = vec![he_id];
         let mut loop_verts = vec![start_v];
 
@@ -793,97 +820,220 @@ impl MeshGraph {
             }
 
             loop_verts.push(end_v);
-            he_id = self.sole_new_boundary_out(end_v, boundary_before)?;
+            he_id = self.sole_new_boundary_out(end_v, opened)?;
             loop_hes.push(he_id);
         }
     }
 
-    /// The vertices of every boundary edge that is not in `boundary_before`: the
-    /// endpoints of the boundary this op opened.
+    /// The vertices the boundary this op opened starts from, each once, sorted.
     ///
-    /// A hole the op opened consists of such edges, so its vertices are all in here -
-    /// which makes this the complete, and only, place a closer has to look.
-    pub(crate) fn opened_boundary_vertices(
-        &self,
-        boundary_before: &HashSet<(VertexId, VertexId)>,
-    ) -> Vec<VertexId> {
-        vertices_of_pairs(self.opened_boundary_pairs(boundary_before))
-    }
-
-    /// The boundary edges that are not in `boundary_before`, sorted: the boundary this op
-    /// opened, across the whole mesh.
-    pub(crate) fn opened_boundary_pairs(
-        &self,
-        boundary_before: &HashSet<(VertexId, VertexId)>,
-    ) -> Vec<(VertexId, VertexId)> {
-        let mut opened: Vec<(VertexId, VertexId)> = self
-            .boundary_edge_pairs()
-            .into_iter()
-            .filter(|pair| !boundary_before.contains(pair))
-            .collect();
-        // The pairs come out of a hash set; the walks start from their vertices in this
-        // order, so give it one that depends on the mesh only.
-        opened.sort_unstable();
-        opened
-    }
-}
-
-/// The vertices of `pairs`, each once, in pair order: where the closers start their walks.
-pub(crate) fn vertices_of_pairs(pairs: Vec<(VertexId, VertexId)>) -> Vec<VertexId> {
-    let mut seen = HashSet::default();
-    let mut vertices = Vec::new();
-    for (a, b) in pairs {
-        for v_id in [a, b] {
-            if seen.insert(v_id) {
-                vertices.push(v_id);
+    /// Every hole the op opened consists of opened halves, so their start vertices are the
+    /// complete - and only - set of places a closer has to look.
+    fn opened_boundary_vertices(&self, opened: &HashSet<HalfedgeId>) -> Vec<VertexId> {
+        let mut vertices: Vec<VertexId> = Vec::new();
+        for he_id in opened {
+            let Some(he) = self.halfedges.get(*he_id) else {
+                continue;
+            };
+            // A half that has since been given a face or removed is no longer boundary.
+            if !he.is_boundary() {
+                continue;
+            }
+            if let Some(start) = he.start_vertex(self) {
+                vertices.push(start);
             }
         }
+        vertices.sort_unstable();
+        vertices.dedup();
+        vertices
     }
-
-    vertices
 }
 
 impl MeshGraph {
-    /// The outgoing boundary halfedge of a vertex whose edge is *not* in `boundary_before` —
-    /// i.e. boundary this op opened — and the lowest id when the vertex has several.
+    /// The outgoing boundary halfedge of `vertex_id` that this op opened, and the lowest id
+    /// when the vertex has several.
     ///
     /// Several means the hole *pinches* there: two lobes of one hole, or two holes, meeting at a
     /// vertex. Taking one deterministically rather than giving up lets the closer close that lobe
-    /// and leave the rest walkable. Refusing there is what left the weld's small-gap rims open —
+    /// and leave the rest walkable. Refusing there is what left the weld's small-gap rims open -
     /// measured: nine opened halfedges with no walkable loop, because one vertex carried two.
     fn sole_new_boundary_out(
         &self,
         vertex_id: VertexId,
-        boundary_before: &(impl BoundaryAtEntry + ?Sized),
+        opened: &HashSet<HalfedgeId>,
     ) -> Option<HalfedgeId> {
         self.outgoing_halfedges
             .get(vertex_id)?
             .iter()
             .copied()
             .filter(|he_id| {
-                self.halfedges.get(*he_id).is_some_and(|he| {
-                    he.is_boundary()
-                        && he.start_vertex(self).is_some_and(|start| {
-                            !boundary_before.was_boundary(start, he.end_vertex)
-                        })
-                })
+                opened.contains(he_id)
+                    && self
+                        .halfedges
+                        .get(*he_id)
+                        .is_some_and(|he| he.is_boundary())
             })
             .min()
     }
 
-    /// The wire edges of the mesh — both halves face-less — as unordered vertex pairs.
-    fn wire_edge_pairs(&self) -> HashSet<(VertexId, VertexId)> {
-        self.halfedges
-            .iter()
-            .filter(|(_, he)| he.is_wire_edge(self))
-            .filter_map(|(_, he)| {
-                he.start_vertex(self)
-                    .map(|start| edge_key(start, he.end_vertex))
-            })
-            .collect()
+    /// The face-less halves of every edge one collapse around `centers` can change: every edge
+    /// of every face incident to them, plus every edge leaving them.
+    ///
+    /// A face removal can only make an edge of a removed face boundary, and the collapse's
+    /// removals are all incident to the collapsed edge's endpoints - then to the survivor and
+    /// whatever the cleanup splits off it - so this is the whole region whose boundary status
+    /// one collapse can change. It is a handful of faces, not the mesh.
+    ///
+    /// Allocation-light on purpose: this runs twice per collapse, so it walks the faces inline
+    /// (no `face_members` vector per face) and dedupes with a linear scan of a list that stays
+    /// below a few dozen entries.
+    fn boundary_halves_around(&self, centers: &[VertexId]) -> Vec<HalfedgeId> {
+        let mut halves: Vec<HalfedgeId> = Vec::with_capacity(centers.len() * 8);
+
+        let push = |mesh: &MeshGraph, he_id: HalfedgeId, halves: &mut Vec<HalfedgeId>| {
+            if let Some(he) = mesh.halfedges.get(he_id)
+                && he.is_boundary()
+                && !halves.contains(&he_id)
+            {
+                halves.push(he_id);
+            }
+        };
+
+        let mut faces: Vec<FaceId> = Vec::with_capacity(centers.len() * 6);
+
+        for &v_id in centers {
+            let Some(out) = self.outgoing_halfedges.get(v_id) else {
+                continue;
+            };
+            for &he_id in out {
+                let Some(he) = self.halfedges.get(he_id) else {
+                    continue;
+                };
+
+                // The edge leaving the vertex, both halves.
+                push(self, he_id, &mut halves);
+                let twin_id = he.twin;
+                if let Some(twin_id) = twin_id {
+                    push(self, twin_id, &mut halves);
+                }
+
+                // Collect the faces on it; each of a vertex's halfedges shares its faces with
+                // its neighbours in the fan, so they are walked once below.
+                for face_id in [
+                    he.face,
+                    twin_id
+                        .and_then(|t| self.halfedges.get(t))
+                        .and_then(|t| t.face),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !faces.contains(&face_id) {
+                        faces.push(face_id);
+                    }
+                }
+            }
+        }
+
+        // Every edge of those faces, both halves.
+        for face_id in faces {
+            let Some(mut member_id) = self.faces.get(face_id).map(|f| f.halfedge) else {
+                continue;
+            };
+            for _ in 0..3 {
+                push(self, member_id, &mut halves);
+                let Some(member) = self.halfedges.get(member_id) else {
+                    break;
+                };
+                if let Some(twin_id) = member.twin {
+                    push(self, twin_id, &mut halves);
+                }
+                let Some(next_id) = member.next else {
+                    break;
+                };
+                member_id = next_id;
+            }
+        }
+
+        halves
+    }
+
+    /// The vertex pairs of the boundary halves `halves` run along.
+    fn boundary_pairs_of(&self, halves: &[HalfedgeId]) -> HashSet<(VertexId, VertexId)> {
+        let mut pairs = HashSet::default();
+        for he_id in halves {
+            if let Some(he) = self.halfedges.get(*he_id)
+                && let Some(start) = he.start_vertex(self)
+            {
+                pairs.insert(edge_key(start, he.end_vertex));
+            }
+        }
+        pairs
+    }
+
+    /// The vertex pairs of the *wires* in `halves`: edges whose both halves are face-less.
+    fn wire_pairs_of(&self, halves: &[HalfedgeId]) -> HashSet<(VertexId, VertexId)> {
+        let mut pairs = HashSet::default();
+        for he_id in halves {
+            if let Some(he) = self.halfedges.get(*he_id)
+                && he.is_wire_edge(self)
+                && let Some(start) = he.start_vertex(self)
+            {
+                pairs.insert(edge_key(start, he.end_vertex));
+            }
+        }
+        pairs
+    }
+
+    /// The vertices `halfedges` run between: the corners of a face, or the ends of a loop.
+    fn corners_of(&self, halfedges: &[HalfedgeId]) -> Vec<VertexId> {
+        let mut corners: Vec<VertexId> = Vec::new();
+        for he_id in halfedges {
+            if let Some(he) = self.halfedges.get(*he_id) {
+                if let Some(start) = he.start_vertex(self)
+                    && !corners.contains(&start)
+                {
+                    corners.push(start);
+                }
+                if !corners.contains(&he.end_vertex) {
+                    corners.push(he.end_vertex);
+                }
+            }
+        }
+        corners
+    }
+
+    /// Records the boundary around `centers` that `before` did not have as boundary: what the
+    /// mutation between the two snapshots opened. A pair that was already boundary is not
+    /// recorded even if it was rebuilt under a new halfedge id, which is what keeps a border
+    /// that was meant to be open out of the closer's reach.
+    fn record_opened_around(
+        &mut self,
+        centers: &[VertexId],
+        before: &HashSet<(VertexId, VertexId)>,
+        before_wires: &HashSet<(VertexId, VertexId)>,
+        opened: &mut HashSet<HalfedgeId>,
+        opened_wires: &mut HashSet<HalfedgeId>,
+    ) {
+        for he_id in self.boundary_halves_around(centers) {
+            let Some(he) = self.halfedges.get(he_id) else {
+                continue;
+            };
+            let Some(start) = he.start_vertex(self) else {
+                continue;
+            };
+            let pair = edge_key(start, he.end_vertex);
+            if !before.contains(&pair) {
+                opened.insert(he_id);
+            }
+            if he.is_wire_edge(self) && !before_wires.contains(&pair) {
+                opened_wires.insert(he_id);
+            }
+        }
     }
 
     /// The boundary of the mesh as unordered vertex pairs.
+    #[cfg(test)]
     pub(crate) fn boundary_edge_pairs(&self) -> HashSet<(VertexId, VertexId)> {
         self.halfedges
             .iter()
@@ -2752,10 +2902,11 @@ mod boundary_loop_closer {
         mesh.positions[rim[2]] = mesh.positions[rim[0]];
 
         let candidates = boundary_vertices(&mesh);
-        let none_was_boundary = HashSet::default();
+        let mut opened = all_boundary_halves(&mesh);
+        let mut opened_wires: HashSet<HalfedgeId> = HashSet::default();
 
         assert!(
-            mesh.close_collapse_boundary_loops(&candidates, &none_was_boundary, 0.0096)
+            mesh.close_collapse_boundary_loops(&candidates, &mut opened, &mut opened_wires, 0.0096)
                 .left_short_edge,
             "a zero-length edge the closer added must be reported, not hidden behind a \
              Converged"
@@ -2772,17 +2923,19 @@ mod boundary_loop_closer {
     fn test_closer_never_seals_a_pre_existing_border() {
         let (mut mesh, _) = pyramid_with_quad_base();
         let faces_before = mesh.faces.len();
-        let boundary_before = mesh.boundary_edge_pairs();
-        let candidates = boundary_vertices(&mesh);
-
         assert_eq!(
-            boundary_before.len(),
+            mesh.boundary_edge_pairs().len(),
             4,
             "the fixture's only boundary is the quad rim"
         );
+        let candidates = boundary_vertices(&mesh);
+        // Nothing was opened by an op here, so the rim is not the closer's to close.
+        let mut opened: HashSet<HalfedgeId> = HashSet::default();
+        let mut opened_wires: HashSet<HalfedgeId> = HashSet::default();
+
         assert!(
             !mesh
-                .close_collapse_boundary_loops(&candidates, &boundary_before, 0.0)
+                .close_collapse_boundary_loops(&candidates, &mut opened, &mut opened_wires, 0.0)
                 .left_short_edge,
             "a refused loop adds no edge, so nothing can be short"
         );
@@ -2792,14 +2945,15 @@ mod boundary_loop_closer {
             "the closer sealed a border that was meant to be open"
         );
 
-        // The same loop, on a mesh where the boundary is new: it closes, in two faces -
-        // the fan, then the triangle the fan leaves.
+        // The same loop, on a mesh where the boundary is new - as if the op had opened it: it
+        // closes, in two faces - the fan, then the triangle the fan leaves.
         let (mut mesh, _) = pyramid_with_quad_base();
-        let none_was_boundary = HashSet::default();
+        let mut opened = all_boundary_halves(&mesh);
+        let mut opened_wires: HashSet<HalfedgeId> = HashSet::default();
 
         assert!(
             !mesh
-                .close_collapse_boundary_loops(&candidates, &none_was_boundary, 0.0)
+                .close_collapse_boundary_loops(&candidates, &mut opened, &mut opened_wires, 0.0)
                 .left_short_edge,
             "no added edge is below a threshold of 0"
         );
@@ -2814,17 +2968,28 @@ mod boundary_loop_closer {
         );
     }
 
+    /// Every face-less half in the mesh: what the closer is allowed to close when a test
+    /// hands it a fixture whose whole boundary is the hole under test.
+    fn all_boundary_halves(mesh: &MeshGraph) -> HashSet<HalfedgeId> {
+        mesh.halfedges
+            .iter()
+            .filter(|(_, he)| he.is_boundary())
+            .map(|(he_id, _)| he_id)
+            .collect()
+    }
+
     /// An edge the closer adds below the threshold is reported: the op may not call the
     /// mesh clean while it exists.
     #[test]
     fn test_closer_reports_an_added_edge_below_the_threshold() {
         let (mut mesh, _) = pyramid_with_quad_base();
         let candidates = boundary_vertices(&mesh);
-        let none_was_boundary = HashSet::default();
+        let mut opened = all_boundary_halves(&mesh);
+        let mut opened_wires: HashSet<HalfedgeId> = HashSet::default();
 
         assert!(
             !mesh
-                .close_collapse_boundary_loops(&candidates, &none_was_boundary, 0.0)
+                .close_collapse_boundary_loops(&candidates, &mut opened, &mut opened_wires, 0.0)
                 .left_short_edge,
             "every edge in the fixture is longer than 0"
         );
@@ -2832,8 +2997,13 @@ mod boundary_loop_closer {
         let (mut mesh, _) = pyramid_with_quad_base();
 
         assert!(
-            mesh.close_collapse_boundary_loops(&candidates, &none_was_boundary, f32::MAX)
-                .left_short_edge,
+            mesh.close_collapse_boundary_loops(
+                &candidates,
+                &mut opened,
+                &mut opened_wires,
+                f32::MAX
+            )
+            .left_short_edge,
             "every added edge is below f32::MAX, so the closer must report one"
         );
     }
@@ -2871,7 +3041,7 @@ mod boundary_loop_closer {
     /// A collapse renames the vertex it absorbs, and with it every old border edge there.
     /// Driven through the real op: a hexagonal pyramid with an open base whose three short
     /// base edges collapse, which renames *every* remaining base edge. Without carrying the
-    /// boundary snapshot through those renames, the closer takes the leftover triangle for
+    /// step's boundary pairs through those renames, the closer takes the leftover triangle for
     /// a hole the op opened and seals a border that was open all along.
     #[test]
     fn test_collapse_keeps_an_old_border_whose_vertices_it_renamed() {
@@ -2932,9 +3102,10 @@ mod boundary_loop_closer {
             }
 
             // As if the op had opened both bases.
-            let none_was_boundary = HashSet::default();
-            let candidates = mesh.opened_boundary_vertices(&none_was_boundary);
-            mesh.close_collapse_boundary_loops(&candidates, &none_was_boundary, 0.0);
+            let mut opened = all_boundary_halves(&mesh);
+            let mut opened_wires: HashSet<HalfedgeId> = HashSet::default();
+            let candidates = mesh.opened_boundary_vertices(&opened);
+            mesh.close_collapse_boundary_loops(&candidates, &mut opened, &mut opened_wires, 0.0);
 
             assert!(mesh.boundary_edge_pairs().is_empty(), "both holes close");
             fingerprints.insert(crate::utils::topology_fingerprint(&mesh));
@@ -2958,9 +3129,11 @@ mod boundary_loop_closer {
         mesh.add_face_from_vertices(a, b, c).expect("the lone face");
 
         // As if the op had opened the whole boundary.
-        let none_was_boundary = HashSet::default();
+        let mut opened = all_boundary_halves(&mesh);
+        let mut opened_wires: HashSet<HalfedgeId> = HashSet::default();
         let candidates = boundary_vertices(&mesh);
-        let pass = mesh.close_collapse_boundary_loops(&candidates, &none_was_boundary, 0.0);
+        let pass =
+            mesh.close_collapse_boundary_loops(&candidates, &mut opened, &mut opened_wires, 0.0);
 
         assert!(pass.progressed);
         assert_eq!(mesh.faces.len(), 0, "the lone triangle is gone, no pillow");
@@ -3000,7 +3173,7 @@ mod tests {
             "precondition: the seed of `c` names the wire"
         );
 
-        let removed = mesh.remove_wire_edges(&[c, tip]);
+        let removed = mesh.remove_wire_edges(&[wire.start_to_end_he_id]);
         assert_eq!(removed.len(), 2, "one wire, both halves reported");
         assert!(!mesh.halfedges.contains_key(wire.start_to_end_he_id));
         assert!(!mesh.halfedges.contains_key(wire.twin_he_id));

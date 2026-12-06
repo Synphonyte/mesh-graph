@@ -176,7 +176,7 @@ impl MeshGraph {
     /// Sorted by key so the result matches the slotmap-order scan this replaced:
     /// the callers free the members in this order, which decides which ids the
     /// next allocations reuse.
-    fn face_members(&self, face_id: FaceId) -> Vec<HalfedgeId> {
+    pub(crate) fn face_members(&self, face_id: FaceId) -> Vec<HalfedgeId> {
         let mut members: Vec<HalfedgeId> = Vec::with_capacity(3);
         let mut vertices: Vec<VertexId> = Vec::with_capacity(3);
 

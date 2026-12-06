@@ -5,6 +5,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `collapse_until_edges_above_min_length` no longer scans the mesh to find the boundary and
+  wires it opened. It records them where they form: before each collapse it takes the
+  boundary around the collapsed edge's endpoints (the faces there are the only ones the
+  collapse can remove), after it records the halves that region gained, and the closer's own
+  removals are recorded the same way. That is two face-sized scans per collapse instead of a
+  whole-mesh snapshot plus a whole-mesh boundary and wire scan per closer iteration; the ten
+  recorded session replays went from 54-58 s to 44 s. The bookkeeping is by halfedge id, not
+  by vertex pair, because the absorb and the cleanups' splits rewrite pairs but leave ids
+  alone; the per-step "was it boundary before" comparison still uses pairs, through
+  `VertexRenames`, so an edge rebuilt under a new id is not mistaken for one this op opened
 - Removing a halfedge now repairs the seed of the vertex it started at: a seed is a raw
   pointer into the halfedge slotmap, so a removal anywhere left it dangling at a vertex
   whose own star need not have changed, and `Vertex::is_boundary` plus every ring walk
