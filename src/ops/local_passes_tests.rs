@@ -1,16 +1,15 @@
-//! Tests for the vertex-seeded collapse pass
-//! ([`MeshGraph::collapse_until_edges_above_min_length_around`]).
+//! Tests for the two vertex-seeded passes - the collapse
+//! ([`MeshGraph::collapse_until_edges_above_min_length_around`]) and the subdivision
+//! ([`MeshGraph::subdivide_until_edges_below_max_length_around`]).
 //!
 //! Three separate promises, which fail independently:
 //!
-//! 1. **Containment** - a pass seeded in one cluster of short edges leaves another one
-//!    alone. That is what makes it cheap: it measures the seed's edges, not the mesh's.
-//! 2. **Growth** - whatever a collapse makes short is picked up. A pass that only ever
-//!    looks at the seed's edges stops at the first rim and leaves the region in band only
-//!    by accident; the comparison against the same-seed `Selection` (which is fixed by
-//!    contract) is what shows the difference.
-//! 3. **Convergence of the region** - after the pass, a whole-mesh pass finds little left
-//!    to do inside that region.
+//! 1. **Containment** - a pass seeded in one cluster leaves another one alone. That is what
+//!    makes it cheap: it measures the seed's edges, not the mesh's.
+//! 2. **Growth** - whatever the pass itself creates is picked up again: a collapse makes
+//!    neighbouring edges short, a split leaves halves that can still be too long. A pass
+//!    that only ever looks at the seed's edges stops at the first rim.
+//! 3. **Convergence of the region** - after the pass, no edge it could reach is out of band.
 
 use crate::hash::HashSet;
 use crate::utils::{build_grid, mesh_invariant_violations};
@@ -235,4 +234,144 @@ fn test_local_collapse_skips_dead_seed_ids() {
     assert_eq!(outcome, EdgeLengthCleanup::Converged);
     assert_eq!(mesh.faces.len(), faces);
     assert!(mesh_invariant_violations(&mesh).is_empty());
+}
+
+// ------------------------------------------------------------ subdivision
+
+/// Longest edge incident to `v`, squared.
+fn longest_edge_at(mesh: &MeshGraph, v: VertexId) -> f32 {
+    mesh.outgoing_halfedges
+        .get(v)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|he_id| mesh.halfedges.contains_key(*he_id))
+        .map(|he_id| mesh.halfedges[he_id].length_squared(mesh))
+        .fold(0.0f32, f32::max)
+}
+
+#[test]
+fn test_local_subdivide_splits_what_the_move_stretched() {
+    const N: usize = 10;
+    let mut mesh = build_grid(N);
+    let ids = grid_ids(&mesh, N);
+    let moved = ids[5 * (N + 1) + 5];
+    // Pull one vertex out by 1.4: its four incident edges go from 1.0 to ~1.72, above the
+    // 1.2 threshold, while the rest of the grid stays below it.
+    let p = mesh.positions[moved];
+    mesh.positions[moved] = p + Vec3::new(1.4, 1.4, 0.0);
+
+    let max_sqr = 1.2f32 * 1.2;
+    let far_positions: Vec<Vec3> = ids.iter().map(|v| mesh.positions[*v]).collect();
+    let before = mesh.halfedges.len();
+
+    let outcome = mesh.subdivide_until_edges_below_max_length_around(
+        [moved],
+        max_sqr,
+        &mut HashSet::default(),
+        &mut HashSet::default(),
+    );
+
+    assert_eq!(outcome, EdgeLengthCleanup::Converged);
+    assert!(mesh_invariant_violations(&mesh).is_empty());
+    assert!(
+        mesh.halfedges.len() > before,
+        "nothing was split, the fixture is vacuous"
+    );
+    assert!(
+        longest_edge_at(&mesh, moved) <= max_sqr,
+        "the moved vertex still has an edge of {:?} (squared) against a {max_sqr} bound",
+        longest_edge_at(&mesh, moved)
+    );
+    // Splitting moves no existing vertex.
+    for (v, before_pos) in ids.iter().zip(&far_positions) {
+        assert_eq!(mesh.positions[*v], *before_pos, "a split moved {v:?}");
+    }
+}
+
+#[test]
+fn test_local_subdivide_refines_deeply_enough() {
+    const N: usize = 8;
+    let mut mesh = build_grid(N);
+    let ids = grid_ids(&mesh, N);
+    let moved = ids[4 * (N + 1) + 4];
+    // Eight times the threshold: one split is not enough, so the halves a split creates have
+    // to be queued again.
+    let p = mesh.positions[moved];
+    mesh.positions[moved] = p + Vec3::new(7.0, 0.0, 0.0);
+
+    let max_sqr = 1.2f32 * 1.2;
+    let outcome = mesh.subdivide_until_edges_below_max_length_around(
+        [moved],
+        max_sqr,
+        &mut HashSet::default(),
+        &mut HashSet::default(),
+    );
+
+    assert_eq!(outcome, EdgeLengthCleanup::Converged);
+    assert!(
+        longest_edge_at(&mesh, moved) <= max_sqr,
+        "deep refinement stopped early: {:?} left",
+        longest_edge_at(&mesh, moved)
+    );
+}
+
+#[test]
+fn test_local_subdivide_leaves_a_separate_stretched_cluster_alone() {
+    const N: usize = 16;
+    let mut mesh = build_grid(N);
+    let ids = grid_ids(&mesh, N);
+    let (seeded, other) = (ids[4 * (N + 1) + 4], ids[12 * (N + 1) + 12]);
+    let max_sqr = 1.2f32 * 1.2;
+    for (v, delta) in [
+        (seeded, Vec3::new(1.4, 1.4, 0.0)),
+        (other, Vec3::new(-1.4, -1.4, 0.0)),
+    ] {
+        let p = mesh.positions[v];
+        mesh.positions[v] = p + delta;
+    }
+    let other_positions: Vec<Vec3> = ids.iter().map(|v| mesh.positions[*v]).collect();
+    let other_before = longest_edge_at(&mesh, other);
+
+    mesh.subdivide_until_edges_below_max_length_around(
+        [seeded],
+        max_sqr,
+        &mut HashSet::default(),
+        &mut HashSet::default(),
+    );
+
+    assert!(mesh_invariant_violations(&mesh).is_empty());
+    assert!(
+        longest_edge_at(&mesh, seeded) <= max_sqr,
+        "the seeded vertex was not refined"
+    );
+    assert_eq!(
+        longest_edge_at(&mesh, other),
+        other_before,
+        "the untouched vertex's edges changed"
+    );
+    for (v, before_pos) in ids.iter().zip(&other_positions) {
+        assert_eq!(
+            mesh.positions[*v], *before_pos,
+            "a vertex outside the seed moved"
+        );
+    }
+}
+
+#[test]
+fn test_local_subdivide_on_an_in_band_mesh_does_nothing() {
+    let mut mesh = build_grid(6);
+    let ids = grid_ids(&mesh, 6);
+    let halfedges = mesh.halfedges.len();
+
+    // The grid's diagonals are sqrt(2) long, so 2.0 squared leaves every edge in band.
+    let outcome = mesh.subdivide_until_edges_below_max_length_around(
+        [ids[3 * 7 + 3]],
+        2.0,
+        &mut HashSet::default(),
+        &mut HashSet::default(),
+    );
+
+    assert_eq!(outcome, EdgeLengthCleanup::Converged);
+    assert_eq!(mesh.halfedges.len(), halfedges);
 }

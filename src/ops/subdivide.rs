@@ -31,6 +31,61 @@ impl MeshGraph {
         )
     }
 
+    /// Subdivides the long edges around `vertices`, and the pieces their splits create.
+    ///
+    /// The subdivide half of the same story as
+    /// [`MeshGraph::collapse_until_edges_above_min_length_around`]: a caller that has just
+    /// moved a region (a brush stroke, a deformed patch) made the edges incident to the moved
+    /// vertices longer, and only those can have crossed `max_length`. Seeding the pass there
+    /// measures a handful of edges instead of every edge of the mesh.
+    ///
+    /// Unlike the collapse, the region does not have to reach further: splitting an edge moves
+    /// no existing vertex (pinned by `test_subdivide_adds_geometry_and_moves_no_existing_vertex`),
+    /// so no edge outside the seed changed length. What it does grow with is its own output -
+    /// a half created by a split can still be too long (an edge ten times too long needs
+    /// several splits), and those halves are what the pass keeps queueing.
+    ///
+    /// Stale ids are skipped.
+    ///
+    /// The outcome is about the region: [`EdgeLengthCleanup::Converged`] means no edge this
+    /// pass could reach is left over the threshold.
+    ///
+    /// This will schedule necessary updates to the QBVH but you have to call
+    /// `refit_bvh()` after the operation.
+    #[instrument(skip(self, vertices))]
+    pub fn subdivide_until_edges_below_max_length_around(
+        &mut self,
+        vertices: impl IntoIterator<Item = VertexId>,
+        max_length_squared: f32,
+        marked_halfedge_ids: &mut HashSet<HalfedgeId>,
+        marked_vertex_ids: &mut HashSet<VertexId>,
+    ) -> EdgeLengthCleanup {
+        // Both directions, as in `run_scoped`: `subdivide_edge` re-pairs twins, so which half
+        // of a pair is the map's key is not stable across the operation.
+        let mut scope: HashSet<HalfedgeId> = HashSet::default();
+        for v_id in vertices {
+            let Some(out) = self.outgoing_halfedges.get(v_id) else {
+                continue;
+            };
+            for &he_id in out {
+                scope.insert(he_id);
+                if let Some(twin_id) = self.halfedges.get(he_id).and_then(|he| he.twin) {
+                    scope.insert(twin_id);
+                }
+            }
+        }
+
+        // The scoped inner adds every half a split creates to the scope, which is exactly the
+        // growth this pass needs; it is `Fixed` with respect to the caller's geometry, so an
+        // over-long edge the stroke did not touch is never queued.
+        self.subdivide_until_edges_below_max_length_inner(
+            max_length_squared,
+            Some(&mut scope),
+            marked_halfedge_ids,
+            marked_vertex_ids,
+        )
+    }
+
     /// Subdivide the edges covered by `selection` until all of them are <= max_length,
     /// leaving the rest of the mesh alone. Please note that you have to provide the
     /// squared value of max_length.
