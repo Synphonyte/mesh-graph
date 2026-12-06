@@ -480,24 +480,14 @@ impl MeshGraph {
             }
         }
 
-        // Only the seeds. The outgoing lists are maintained incrementally by every removal
-        // (`repair_seed_after_removal`), so rebuilding them here cost 5x the rest of the pass
-        // for nothing: 1.15 ms -> 0.19 ms on a converged pass at 58,016 halfedges, which is the
-        // steady state of a brush stroke.
+        // No whole-mesh seed pass here. Every step keeps the seeds honest where it changes them:
+        // each removal repairs the vertex whose seed it can dangle (`repair_seed_after_removal`),
+        // and `collapse_edge_inner` ends by re-seeding the survivor and anything the cleanup split
+        // off it. The candidate checks are `&self`, so polling an edge cannot leave a seed behind
+        // - which was the other source, and the one a final pass used to cover. What that pass
+        // cost: 0.06-0.13 ms of every call, measured on a converged 55,680-halfedge grid (0.183 ->
+        // 0.117 ms per pass).
         //
-        // That was unsafe until the merge stopped reading list order positionally. This pass
-        // also re-imposed a canonical order on every vertex's outgoing list, and the merge took
-        // the first entry that fit in three places (the opened loop half, the region
-        // breadth-first order, the face-removal batch), so a list left in
-        // op-history order changed the weld: one of the 1188 swept cells of
-        // `weld_order_sweep_stays_watertight` ended with a hole rim. Those sites choose by id
-        // now, and `test_merge_one_ring_shape_is_independent_of_outgoing_list_order` holds it.
-        //
-        // The seeds are still whole-mesh: a seed is a raw pointer into the halfedge slotmap,
-        // and removing or re-pairing a halfedge anywhere can leave one dangling at a vertex
-        // whose own star never changed.
-        self.normalize_seeds();
-
         // The collapse can leave a closed region one or two faces short of
         // watertight: a twin-side face removal + the neighborhood cleanup consume
         // the star of the collapsed edge, and when the two sheets meet (coincident
@@ -1046,13 +1036,13 @@ impl MeshGraph {
     }
 
     #[inline]
-    pub fn can_collapse_edge(&mut self, halfedge_id: HalfedgeId) -> bool {
+    pub fn can_collapse_edge(&self, halfedge_id: HalfedgeId) -> bool {
         self.can_collapse_edge_inner(halfedge_id).is_some()
     }
 
     #[instrument(skip(self))]
     pub fn can_collapse_edge_inner(
-        &mut self,
+        &self,
         halfedge_id: HalfedgeId,
     ) -> Option<(HalfedgeId, VertexId, VertexId, Vec3)> {
         //          end_vertex
@@ -1088,16 +1078,7 @@ impl MeshGraph {
             .or_else(error_none!("Twin halfedge not found"))?;
 
         let start_vertex_id = twin.end_vertex;
-        self.vertices
-            .get_mut(start_vertex_id)
-            .or_else(error_none!("Start vertex not found"))?
-            .outgoing_halfedge = Some(halfedge_id);
-
         let end_vertex_id = he.end_vertex;
-        self.vertices
-            .get_mut(end_vertex_id)
-            .or_else(error_none!("End vertex not found"))?
-            .outgoing_halfedge = Some(twin_id);
 
         let start_pos = self
             .positions
@@ -1420,6 +1401,14 @@ impl MeshGraph {
             result.removed_vertices.extend(cleanup.removed_vertices);
             result.removed_halfedges.extend(cleanup.removed_halfedges);
             result.removed_faces.extend(cleanup.removed_faces);
+
+            // The survivor and whatever the cleanup split off it are left with a seed picked by
+            // the re-link above and by the face removals, and a boundary vertex has to be seeded
+            // with a boundary halfedge (`Vertex::is_boundary` and the ring walk rely on it). This
+            // is one-ring local, and it is why neither caller has to re-seed afterwards.
+            self.seed_boundary_around(
+                std::iter::once(start_v_id).chain(result.added_vertices.iter().copied()),
+            );
         } else {
             self.remove_only_vertex(start_v_id);
 
@@ -1467,19 +1456,7 @@ impl MeshGraph {
 
         let center_pos = (start_pos + end_pos) * 0.5;
 
-        let result =
-            self.collapse_edge_inner(halfedge_id, twin_id, start_v_id, end_v_id, center_pos);
-
-        // The collapse re-links the survivor's star and the faces around it, and the face
-        // removals leave arbitrary seeds on the survivor, its neighbours and any vertex the
-        // cleanup split off. Ring walks and `Vertex::is_boundary` need a boundary seed on a
-        // boundary vertex. (`collapse_until_*` gets the same from its final
-        // `rebuild_outgoing_halfedges` instead.)
-        self.seed_boundary_around(
-            std::iter::once(start_v_id).chain(result.added_vertices.iter().copied()),
-        );
-
-        result
+        self.collapse_edge_inner(halfedge_id, twin_id, start_v_id, end_v_id, center_pos)
     }
 
     /// Remove a halfedge face and re-connecting the adjacent halfedges.
@@ -1596,6 +1573,8 @@ impl MeshGraph {
         self.halfedges.remove(prev_he_id);
         self.remove_outgoing_halfedge(next_he_derived_start, next_he_id);
         self.remove_outgoing_halfedge(prev_he_derived_start, prev_he_id);
+        // The two halves are gone, so the vertices that may have named them need a live seed
+        // before anything reads one (the caller's own re-seed is one ring away).
         self.repair_seed_after_removal(next_he_derived_start);
         self.repair_seed_after_removal(prev_he_derived_start);
 
@@ -2184,8 +2163,7 @@ mod link_condition_tests {
             11, 6, 1, 10, 4, 6, 3, 3, 6, 12, 1, 6, 4, 6, 5, 12, 11, 8, 6,
         ];
 
-        let (mut mesh, vertex_ids) =
-            MeshGraph::indexed_triangles_and_vertex_ids(&positions, &indices);
+        let (mesh, vertex_ids) = MeshGraph::indexed_triangles_and_vertex_ids(&positions, &indices);
         let start = vertex_ids[2];
         let end = vertex_ids[6];
         let halfedge_id = mesh
@@ -2219,7 +2197,7 @@ mod link_condition_tests {
         ];
         // (0, 1, 2) and (0, 2, 3): the diagonal 0-2 is interior.
         let indices = [0, 1, 2, 0, 2, 3];
-        let (mut mesh, ids) = MeshGraph::indexed_triangles_and_vertex_ids(&positions, &indices);
+        let (mesh, ids) = MeshGraph::indexed_triangles_and_vertex_ids(&positions, &indices);
 
         let diagonal = mesh
             .halfedges_from_to(ids[0], ids[2])
@@ -2247,7 +2225,7 @@ mod link_condition_tests {
             Vec3::new(0.0, 1.0, 0.2),
         ];
         let indices = [0, 1, 2, 0, 2, 3];
-        let (mut mesh, ids) = MeshGraph::indexed_triangles_and_vertex_ids(&positions, &indices);
+        let (mesh, ids) = MeshGraph::indexed_triangles_and_vertex_ids(&positions, &indices);
 
         let border = mesh
             .halfedges

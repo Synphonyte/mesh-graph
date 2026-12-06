@@ -649,6 +649,28 @@ mod boundary_seed_single_op_tests {
         }
     }
 
+    /// Polling every edge as a candidate leaves the seeds untouched.
+    ///
+    /// `can_collapse_edge` used to seed the candidate's two endpoints (the ring walks its checks
+    /// do), and a *rejected* candidate kept those seeds - so what the mesh was left with depended
+    /// on the last edge polled: on the border, an interior seed on a boundary vertex, which
+    /// stops `Vertex::is_boundary` and every ring walk short. The writes are gone (both checks
+    /// take `&self`), and this is what keeps them gone.
+    #[test]
+    fn test_can_collapse_edge_leaves_boundary_seeds() {
+        let (mesh, _) = grid();
+        assert!(misseeded(&mesh).is_empty());
+
+        let halfedges: Vec<HalfedgeId> = mesh.halfedges.iter().map(|(id, _)| id).collect();
+        for he_id in halfedges {
+            if !mesh.halfedges.contains_key(he_id) {
+                continue;
+            }
+            mesh.can_collapse_edge(he_id);
+            assert!(misseeded(&mesh).is_empty(), "polling {he_id:?}");
+        }
+    }
+
     #[test]
     fn test_collapse_edge_keeps_boundary_seeds() {
         for (a, b) in [((1, 1), (2, 1)), ((1, 0), (2, 0)), ((5, 5), (6, 5))] {

@@ -5,6 +5,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `collapse_until_edges_above_min_length` no longer runs a whole-vertex seed pass. The seeds
+  are maintained where they change: a removal repairs the vertex whose seed it can dangle, and
+  `collapse_edge_inner` ends by re-seeding the survivor and anything the cleanup split off it
+  (which is what `collapse_edge` already did as its wrapper, so both callers get it from the
+  same place). `can_collapse_edge` and `can_collapse_edge_inner` no longer write the candidate's
+  two seeds - they only did so for their own ring walks and never put them back, so a *rejected*
+  candidate left the mesh with an interior seed on a boundary vertex and every later ring walk
+  stopped short; both take `&self` now, which is a widening for callers. Measured on a 55,680-
+  halfedge grid: a converged pass 0.183 -> 0.117 ms, at 118,160 halfedges 0.377 -> 0.250 ms; a
+  run that collapses half the grid costs about 2-5% more (33.2 ms against 32.5 ms at 55,680),
+  because the seed work is per collapse instead of once per run. The op's only remaining
+  whole-mesh read is the candidate scan
 - `collapse_until_edges_above_min_length` no longer scans the mesh to find the boundary and
   wires it opened. It records them where they form: before each collapse it takes the
   boundary around the collapsed edge's endpoints (the faces there are the only ones the

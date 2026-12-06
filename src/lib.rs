@@ -1589,13 +1589,13 @@ impl MeshGraph {
     /// Normalizes every vertex's seed pointer (`vertices[v].outgoing_halfedge`) without
     /// rebuilding the outgoing lists.
     ///
-    /// [`Self::rebuild_outgoing_halfedges`] does two jobs, and only one of them needs a
-    /// whole-mesh pass: the lists are maintained incrementally by every removal, while the
-    /// seeds are not. A seed is a raw pointer into the halfedge slotmap, so removing a
-    /// halfedge anywhere leaves the seed of the vertex it started at dangling - at a vertex
-    /// whose own star need not have changed - and re-pairing a twin moves a halfedge's start
-    /// to another vertex, silently re-pointing that seed. Only a pass over every vertex finds
-    /// both, which is why an op that repairs just the stars it worked on is not equivalent.
+    /// [`Self::rebuild_outgoing_halfedges`] does two jobs, and neither needs a whole-mesh pass on
+    /// its own: the lists are maintained incrementally by every removal, and the seeds are
+    /// repaired where they change - a removal repairs the vertex whose seed it can dangle
+    /// (`repair_seed_after_removal`), and a collapse step re-seeds the survivor and everything it
+    /// split off. This is therefore the seed half of a rebuild, and a belt-and-braces pass for
+    /// callers that cannot trust the incremental maintenance; no op depends on it, since
+    /// `collapse_until_edges_above_min_length` stopped calling it.
     ///
     /// Not a drop-in replacement for [`Self::rebuild_outgoing_halfedges`] in every path: the
     /// lists the rebuild also produces never differ from the incrementally maintained ones in

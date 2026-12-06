@@ -57,24 +57,29 @@ impl MeshGraph {
     /// Calls [`Self::make_outgoing_halfedge_boundary_if_possible`] on each live vertex of
     /// `centers` and on each vertex of their one-rings.
     ///
-    /// A set rather than a `Vec` with a linear membership test: a caller can pass every vertex
-    /// a whole-mesh pass rebuilt (thousands), and the scan would then be quadratic. The order
-    /// does not matter - each vertex's seed is derived from its own outgoing list alone.
+    /// A `Vec` rather than a set: both callers pass one vertex (or a handful) and the dedupe is
+    /// over that vertex's one-ring, so the list stays around ten entries and a linear membership
+    /// test is cheaper than a hash. The order does not matter - each vertex's seed is derived
+    /// from its own outgoing list alone.
     ///
     /// Each centre and ring vertex gets [`Self::repair_seed_after_removal`], not just the
     /// boundary preference: a vertex here can hold a seed that a removal in the same op made
     /// dead while having no boundary halfedge left to point at, and a boundary-only pass
     /// would leave that seed dangling.
     pub(crate) fn seed_boundary_around(&mut self, centers: impl IntoIterator<Item = VertexId>) {
-        let mut vertices: crate::hash::HashSet<VertexId> = crate::hash::HashSet::default();
+        let mut vertices: Vec<VertexId> = Vec::with_capacity(12);
         for center in centers {
             let Some(out) = self.outgoing_halfedges.get(center) else {
                 continue;
             };
-            vertices.insert(center);
+            if !vertices.contains(&center) {
+                vertices.push(center);
+            }
             for he_id in out {
-                if let Some(he) = self.halfedges.get(*he_id) {
-                    vertices.insert(he.end_vertex);
+                if let Some(he) = self.halfedges.get(*he_id)
+                    && !vertices.contains(&he.end_vertex)
+                {
+                    vertices.push(he.end_vertex);
                 }
             }
         }
