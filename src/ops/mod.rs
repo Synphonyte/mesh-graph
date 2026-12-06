@@ -2,6 +2,8 @@ mod add;
 mod cleanup;
 mod collapse;
 mod edit;
+#[cfg(test)]
+mod local_collapse_tests;
 mod merge_one_ring;
 mod query;
 mod remove;

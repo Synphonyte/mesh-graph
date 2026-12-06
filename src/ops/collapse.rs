@@ -116,6 +116,43 @@ fn push_missing(origins: &mut Vec<VertexId>, v_ids: Vec<VertexId>) {
     }
 }
 
+/// What a collapse pass may collapse, and therefore what it has to measure.
+#[derive(Debug)]
+enum CollapseRegion<'a> {
+    /// Every edge of the mesh. What a whole-mesh pass promises.
+    WholeMesh,
+    /// Exactly these halfedges (both directions), fixed by the caller. The region cannot grow:
+    /// an edge outside it is never queued, so a collapse's rim cannot pull the pass outward.
+    Fixed(&'a HashSet<HalfedgeId>),
+    /// The halfedges incident to what the caller moved. Unlike [`Self::Fixed`] the pass keeps
+    /// whatever its own collapses make short: a collapse moves the survivor, the whole one-ring
+    /// of the survivor is re-measured and queued below the threshold, and a cleanup that splits
+    /// a vertex adds the split-off vertices' edges the same way. Geometry the collapses never
+    /// touch is never measured, so the region cannot run away from what the caller changed.
+    Around(HashSet<HalfedgeId>),
+}
+
+impl CollapseRegion<'_> {
+    /// Whether an edge, one of whose halves is `he_id` and whose twin is `twin_id`, may be
+    /// queued for a collapse.
+    fn admits(&self, he_id: HalfedgeId, twin_id: HalfedgeId) -> bool {
+        match self {
+            // A growing region is admitted by construction: only the one-ring of a vertex this
+            // run just moved is ever offered here.
+            Self::WholeMesh | Self::Around(_) => true,
+            Self::Fixed(scope) => scope.contains(&he_id) || scope.contains(&twin_id),
+        }
+    }
+
+    fn halfedges(&self) -> Option<&HashSet<HalfedgeId>> {
+        match self {
+            Self::WholeMesh => None,
+            Self::Fixed(scope) => Some(scope),
+            Self::Around(scope) => Some(scope),
+        }
+    }
+}
+
 /// What one run of [`MeshGraph::close_collapse_boundary_loops`] did.
 #[derive(Default)]
 struct CollapseCloserPass {
@@ -142,7 +179,61 @@ impl MeshGraph {
         min_length_squared: f32,
         marked_vertices: &mut HashSet<VertexId>,
     ) -> EdgeLengthCleanup {
-        self.collapse_until_edges_above_min_length_inner(min_length_squared, None, marked_vertices)
+        self.collapse_until_edges_above_min_length_inner(
+            min_length_squared,
+            &CollapseRegion::WholeMesh,
+            marked_vertices,
+        )
+    }
+
+    /// Collapses the short edges around `vertices`, and then whatever their collapse makes
+    /// short.
+    ///
+    /// This is the pass for a caller that has just changed a region - a brush stroke, a
+    /// deformed patch, a weld's moved vertices - after an initial whole-mesh pass has already
+    /// cleaned the mesh. Only the edges incident to a vertex that moved can have become short,
+    /// so seeding the pass there measures a handful of edges instead of every edge of the
+    /// mesh, and the region then carries itself: collapsing an edge moves its survivor, its
+    /// whole one-ring is re-measured and every edge below the threshold is queued, and a
+    /// cleanup that splits a vertex off the survivor contributes the split-off vertex's edges
+    /// the same way. Nothing else is measured, so geometry no collapse touched is never
+    /// considered - the pass cannot eat outward past the region the caller's edit and the
+    /// collapses themselves reach.
+    ///
+    /// Stale ids in `vertices` are skipped; a dead vertex has no edges left to seed.
+    ///
+    /// The outcome is about the region: [`EdgeLengthCleanup::Converged`] means no candidate
+    /// this pass could reach is left below the threshold, not that the whole mesh is in band.
+    ///
+    /// This will schedule necessary updates to the BVH but you have to call
+    /// `refit_bvh()` after the operation.
+    #[instrument(skip(self, vertices))]
+    pub fn collapse_until_edges_above_min_length_around(
+        &mut self,
+        vertices: impl IntoIterator<Item = VertexId>,
+        min_length_squared: f32,
+        marked_vertices: &mut HashSet<VertexId>,
+    ) -> EdgeLengthCleanup {
+        // Both directions, like `run_scoped`: which half of a pair is the map's key is
+        // recomputed from the twins, and a re-pairing during the run can change it.
+        let mut seeds: HashSet<HalfedgeId> = HashSet::default();
+        for v_id in vertices {
+            let Some(out) = self.outgoing_halfedges.get(v_id) else {
+                continue;
+            };
+            for &he_id in out {
+                seeds.insert(he_id);
+                if let Some(twin_id) = self.halfedges.get(he_id).and_then(|he| he.twin) {
+                    seeds.insert(twin_id);
+                }
+            }
+        }
+
+        self.collapse_until_edges_above_min_length_inner(
+            min_length_squared,
+            &CollapseRegion::Around(seeds),
+            marked_vertices,
+        )
     }
 
     /// Collapses the edges covered by `selection` until they are all above the minimum
@@ -178,7 +269,7 @@ impl MeshGraph {
         self.run_scoped(selection, |mg, scope| {
             mg.collapse_until_edges_above_min_length_inner(
                 min_length_squared,
-                Some(scope),
+                &CollapseRegion::Fixed(scope),
                 marked_vertices,
             )
         })
@@ -187,14 +278,14 @@ impl MeshGraph {
     fn collapse_until_edges_above_min_length_inner(
         &mut self,
         min_length_squared: f32,
-        scope: Option<&mut HashSet<HalfedgeId>>,
+        region: &CollapseRegion<'_>,
         marked_vertices: &mut HashSet<VertexId>,
     ) -> EdgeLengthCleanup {
         #[cfg(feature = "instrumentation")]
         crate::set_current_op("collapse");
         #[cfg(feature = "instrumentation")]
         crate::probe_chain_begin(self);
-        let pending = match scope.as_deref() {
+        let pending = match region.halfedges() {
             Some(scope) => self.halfedges_map_in(scope, |len_sqr| len_sqr < min_length_squared),
             None => self.halfedges_map(|len_sqr| len_sqr < min_length_squared),
         };
@@ -422,17 +513,14 @@ impl MeshGraph {
                         EdgeLengthCleanup::Stalled
                     );
 
-                    // The one-ring of a collapsed vertex reaches past the selection at
-                    // its rim. Only edges in scope may be queued, or the operation would
-                    // eat outward into unselected geometry. The BVH refresh below is
-                    // deliberately *not* skipped for them: an out-of-scope face sharing
-                    // the moved vertex has changed shape, so its stored AABB is stale
-                    // whether or not its edges are eligible for collapse.
-                    let in_scope = scope
-                        .as_deref()
-                        .is_none_or(|s| s.contains(&halfedge_id) || s.contains(&twin_id));
-
-                    if in_scope {
+                    // The one-ring of a collapsed vertex reaches past a fixed scope at its
+                    // rim. A fixed region queues nothing out there, or the operation would eat
+                    // outward into unselected geometry; a whole-mesh or seeded region does
+                    // (that is what "the pass keeps what its collapses make short" means). The
+                    // BVH refresh below is deliberately *not* skipped for a refused edge: an
+                    // out-of-scope face sharing the moved vertex has changed shape, so its
+                    // stored AABB is stale whether or not its edges are eligible for collapse.
+                    if region.admits(halfedge_id, twin_id) {
                         halfedges_to_check.insert(halfedge_id.min(twin_id));
                     }
 

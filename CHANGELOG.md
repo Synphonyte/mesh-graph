@@ -5,6 +5,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added `collapse_until_edges_above_min_length_around`: the collapse pass seeded from the
+  vertices a caller just changed, for the case that follows an initial whole-mesh pass (a brush
+  stroke, a deformed patch, a weld's moved vertices). It measures the edges incident to the
+  seeds instead of every edge of the mesh, and then keeps whatever its own work makes short:
+  collapsing an edge moves its survivor, whose whole one-ring is re-measured and queued below
+  the threshold, and a cleanup that splits a vertex contributes the split-off vertex's edges the
+  same way. Unlike the `Selection`-scoped variant the region grows with the collapses, which is
+  what lets it converge the region it reaches; geometry no collapse touches is never measured.
+  Measured on a converged 55,680-halfedge grid, brush-stroke shaped work (30 strokes moving one
+  vertex and its one-ring): 0.009 ms per stroke against 0.186 ms for the whole-mesh pass, with
+  the same faces removed (18432 -> 18374 in both)
 - `collapse_until_edges_above_min_length` no longer runs a whole-vertex seed pass. The seeds
   are maintained where they change: a removal repairs the vertex whose seed it can dangle, and
   `collapse_edge_inner` ends by re-seeding the survivor and anything the cleanup split off it
