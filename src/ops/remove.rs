@@ -910,3 +910,89 @@ mod log_noise_tests {
         );
     }
 }
+
+/// `flip_edge`'s precondition is a refusal, not a debug-only note.
+///
+/// It used to be a `debug_assert!`: a release build flipped anyway and left two edges between
+/// the same two vertices, or a self-loop, which the halfedge structure cannot represent. The
+/// predicate behind the refusal is public, so a caller can ask first instead of mirroring the
+/// check and drifting from it.
+#[cfg(test)]
+mod flip_edge_precondition_tests {
+    use glam::vec3;
+
+    use crate::{HalfedgeId, MeshGraph, VertexId};
+
+    const N: usize = 6;
+
+    /// An `N x N` grid of unit quads, each split along the `(i, j)`-`(i + 1, j + 1)` diagonal.
+    /// The diagonal of a quad has the quad's other two corners as its opposite pair, and they
+    /// are *not* connected - so that one can be flipped. An axis-aligned edge of the grid has
+    /// the diagonal as its opposite pair, and that edge exists - so it cannot.
+    fn grid() -> (MeshGraph, Vec<VertexId>) {
+        let mut positions = vec![];
+        for j in 0..=N {
+            for i in 0..=N {
+                positions.push(vec3(i as f32, j as f32, 0.0));
+            }
+        }
+        let mut indices = vec![];
+        for j in 0..N {
+            for i in 0..N {
+                indices.extend([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                indices.extend([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+            }
+        }
+        MeshGraph::indexed_triangles_and_vertex_ids(&positions, &indices)
+    }
+
+    fn at(i: usize, j: usize) -> usize {
+        j * (N + 1) + i
+    }
+
+    fn he(mesh: &MeshGraph, v: &[VertexId], a: (usize, usize), b: (usize, usize)) -> HalfedgeId {
+        mesh.halfedge_from_to(v[at(a.0, a.1)], v[at(b.0, b.1)])
+            .expect("grid edge")
+    }
+
+    #[test]
+    fn test_can_flip_edge_matches_what_flip_edge_does() {
+        let (mut mesh, v) = grid();
+
+        // The quad's other two corners are its own diagonal, so flipping this edge across
+        // them would duplicate it.
+        let across_the_diagonal = he(&mesh, &v, (0, 0), (1, 0));
+        assert!(!mesh.can_flip_edge(across_the_diagonal));
+
+        // The diagonal itself is fine: its opposite pair are the corners the diagonal does not
+        // touch, and no edge joins them yet.
+        let diagonal = he(&mesh, &v, (0, 0), (1, 1));
+        assert!(mesh.can_flip_edge(diagonal));
+
+        // A border edge has no second face to flip into.
+        let border = he(&mesh, &v, (0, 0), (0, 1));
+        assert!(!mesh.can_flip_edge(border));
+
+        let faces_before = mesh.faces.len();
+        let halfedges_before = mesh.halfedges.len();
+
+        // The refusal leaves the mesh exactly as it was, in every build.
+        mesh.flip_edge(across_the_diagonal);
+        assert_eq!(mesh.faces.len(), faces_before);
+        assert_eq!(mesh.halfedges.len(), halfedges_before);
+        assert!(mesh.halfedge_from_to(v[at(0, 0)], v[at(1, 0)]).is_some());
+        assert_eq!(
+            crate::utils::mesh_invariant_violations(&mesh),
+            Vec::<String>::new()
+        );
+
+        // The allowed flip happens.
+        mesh.flip_edge(diagonal);
+        assert!(mesh.halfedge_from_to(v[at(0, 0)], v[at(1, 1)]).is_none());
+        assert_eq!(mesh.faces.len(), faces_before);
+        assert_eq!(
+            crate::utils::mesh_invariant_violations(&mesh),
+            Vec::<String>::new()
+        );
+    }
+}

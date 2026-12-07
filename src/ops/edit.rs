@@ -447,6 +447,34 @@ impl MeshGraph {
     /// duplicate edge; that is only checked in debug builds, since it costs a scan of a
     /// vertex's outgoing halfedges.
     #[instrument(skip(self))]
+    /// Whether [`Self::flip_edge`] would give a valid mesh for this halfedge.
+    ///
+    /// `false` for an edge on the border (there is no second face to flip into), when the two
+    /// opposite corners are the same vertex, or when they are already connected by an edge:
+    /// flipping would create a second edge between them, which the halfedge structure cannot
+    /// represent. [`Self::flip_edge`] refuses exactly these, and does nothing but log.
+    pub fn can_flip_edge(&self, halfedge_id: HalfedgeId) -> bool {
+        let Some(he) = self.halfedges.get(halfedge_id) else {
+            return false;
+        };
+        let Some(twin_he) = he.twin.and_then(|twin_id| self.halfedges.get(twin_id)) else {
+            return false;
+        };
+        let (Some(opposite_v_id), Some(twin_opposite_v_id)) = (
+            he.next.and_then(|next_id| self.halfedges.get(next_id)),
+            twin_he.next.and_then(|next_id| self.halfedges.get(next_id)),
+        ) else {
+            return false;
+        };
+        let (opposite_v_id, twin_opposite_v_id) =
+            (opposite_v_id.end_vertex, twin_opposite_v_id.end_vertex);
+
+        opposite_v_id != twin_opposite_v_id
+            && self
+                .halfedge_from_to(opposite_v_id, twin_opposite_v_id)
+                .is_none()
+    }
+
     pub fn flip_edge(&mut self, halfedge_id: HalfedgeId) {
         #[cfg(feature = "rerun")]
         self.log_he_rerun("flip", halfedge_id);
@@ -479,13 +507,25 @@ impl MeshGraph {
         let twin_opposite_v_id = twin_next_he.end_vertex;
         let twin_next_twin_he_id = unwrap_or_return!(twin_next_he.twin, "Next twin twin not found");
 
-        debug_assert!(
-            opposite_v_id != twin_opposite_v_id
-                && self
-                    .halfedge_from_to(opposite_v_id, twin_opposite_v_id)
-                    .is_none(),
-            "flip_edge: the flipped edge {opposite_v_id:?}-{twin_opposite_v_id:?} is a self-loop or already exists"
-        );
+        // The precondition used to be a `debug_assert!` only, so a release build performed the
+        // flip and silently left two edges between the same two vertices - or a self-loop -
+        // which the halfedge structure cannot represent. Ask first, then say so and stop: a
+        // caller that wants to know before calling has `can_flip_edge`.
+        if !self.can_flip_edge(halfedge_id) {
+            error!(
+                "flip_edge: {halfedge_id:?} cannot be flipped - it is a border edge, or the \
+                 edge it would become ({opposite_v_id:?}-{twin_opposite_v_id:?}) is a self-loop \
+                 or already exists"
+            );
+            debug_assert!(
+                opposite_v_id != twin_opposite_v_id
+                    && self
+                        .halfedge_from_to(opposite_v_id, twin_opposite_v_id)
+                        .is_none(),
+                "flip_edge: the flipped edge {opposite_v_id:?}-{twin_opposite_v_id:?} is a self-loop or already exists"
+            );
+            return;
+        }
 
         // checked at the start
         self.halfedges[halfedge_id].end_vertex = opposite_v_id;

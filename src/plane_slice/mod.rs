@@ -113,9 +113,17 @@ pub fn plane_slice(
             .unwrap();
     }
 
-    // Exact matching: `intersect_triangle_with_xy_plane` computes each crossing
-    // bit-identically from both faces of its edge.
-    let mut hash_grid = HashGrid::new(min_bounds, max_bounds).with_match_tolerance_sqr(0.0);
+    // `intersect_triangle_with_xy_plane` computes each crossing bit-identically from both
+    // faces of its edge, but stitching cannot rely on that alone. The ends of neighbouring
+    // lines are computed from the same edge, so they usually agree
+    // bit for bit - but not always: a snapped vertex faces an interpolated crossing, and a
+    // segmentation can carry two vertices at one position that differ in the last bit. At
+    // coordinates around 50 an ulp is 4e-6, so matching exactly splits one contour into two
+    // arcs whose ends are that far apart, which is the "splits one contour into two" report
+    // against 0.12. A few ulps of the mesh's own scale joins those and nothing else.
+    let match_tolerance_sqr = HashGrid::tolerance_for_bounds_sqr(min_bounds, max_bounds);
+    let mut hash_grid =
+        HashGrid::new(min_bounds, max_bounds).with_match_tolerance_sqr(match_tolerance_sqr);
 
     for face in mesh_graph.faces.values() {
         if let Some((point1, point2)) =

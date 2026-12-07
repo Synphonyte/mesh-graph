@@ -5,6 +5,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `plane_slice` matches the ends of neighbouring lines within a few ulps of the mesh's own
+  scale instead of exactly. At a coordinate of 50 an f32 ulp is 4e-6, so two ends that reach the
+  same place by different arithmetic - a snapped vertex against an interpolated crossing, a
+  duplicate vertex against its twin - were left unjoined and one contour came back as two arcs.
+  `HashGrid::tolerance_for_bounds_sqr` is the tolerance, and it stays far below the 1e-3 of
+  distance the old default joined, so distinct crossings still stay distinct
+- `flip_edge` refuses an invalid flip in every build instead of only asserting in debug and
+  corrupting the mesh in release: a border edge, or a flip that would create a second edge
+  between the two opposite corners. `MeshGraph::can_flip_edge` is the predicate, so a caller can
+  ask before calling instead of mirroring the check
+
 ## [0.12.0] - 2026-12-07
 
 - Added `collapse_until_edges_above_min_length_reporting`: the whole-mesh pass, reporting every
