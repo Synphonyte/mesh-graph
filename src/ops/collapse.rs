@@ -2161,7 +2161,7 @@ mod test {
         use crate::{integrations::gltf, utils::get_tracing_subscriber};
 
         get_tracing_subscriber();
-        let mut meshgraph = gltf::load("src/ops/glb/can_collapse_edge.glb").unwrap();
+        let meshgraph = gltf::load("src/ops/glb/can_collapse_edge.glb").unwrap();
 
         #[cfg(feature = "rerun")]
         meshgraph.log_rerun();
@@ -2203,7 +2203,7 @@ mod test {
         use crate::{integrations::gltf, utils::get_tracing_subscriber};
 
         get_tracing_subscriber();
-        let mut meshgraph = gltf::load("src/ops/glb/cannot_collapse_edge.glb").unwrap();
+        let meshgraph = gltf::load("src/ops/glb/cannot_collapse_edge.glb").unwrap();
 
         #[cfg(feature = "rerun")]
         meshgraph.log_rerun();
