@@ -5,6 +5,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-07
+
 - Added `collapse_until_edges_above_min_length_reporting`: the whole-mesh pass, reporting every
   vertex it moved or created. A caller that keeps per-vertex state next to the mesh (a collider,
   a cache) has to revisit exactly the vertices that changed; without the report it can only sync
@@ -15,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vertex, so only the halves a split creates can still be too long. Measured on a
   55,680-halfedge grid: 0.139 ms against 0.026 ms in band, and 0.213 against 0.037 ms for a
   stroke that stretches one vertex, with the same 18 halfedges added by both
+- Added `subdivide_until_edges_below_max_length_reporting`: the whole-mesh subdivision,
+  reporting every vertex it creates. A split leaves edges of its own - the halves, and the
+  spokes to the opposite corners - and this pass only checks them against the maximum, so one
+  can be shorter than the caller's minimum with nothing in the same cleanup noticing. Both
+  reporting passes now fill their out-set unconditionally; the `marked_*` sets keep their
+  conditional rule, which is the caller's protection set, not a change report
 - `collapse_until_edges_above_min_length_around` now reports the vertices it moved and created
   (`moved_out`), pruned to live ids. A collapse to a midpoint lengthens some of the survivor's
   edges, so a pass that runs after it - the subdivision above all - has to be seeded where the
