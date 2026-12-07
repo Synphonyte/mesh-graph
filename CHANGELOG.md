@@ -5,6 +5,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Added `collapse_until_edges_above_min_length_reporting`: the whole-mesh pass, reporting every
+  vertex it moved or created. A caller that keeps per-vertex state next to the mesh (a collider,
+  a cache) has to revisit exactly the vertices that changed; without the report it can only sync
+  all of them. The seeded variant reports the same thing
 - Added `subdivide_until_edges_below_max_length_around`: the subdivision half of the same
   story - a caller that moved a region made the edges incident to what it moved longer, so the
   pass is seeded there. It needs less growth than the collapse: a split moves no existing

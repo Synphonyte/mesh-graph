@@ -187,6 +187,28 @@ impl MeshGraph {
         )
     }
 
+    /// [`Self::collapse_until_edges_above_min_length`], reporting every vertex the run moved or
+    /// created.
+    ///
+    /// Same pass, same result; the out-set is what a caller needs when it keeps per-vertex
+    /// state next to the mesh (a collider, a cache) and has to revisit exactly the vertices that
+    /// changed instead of all of them. [`Self::collapse_until_edges_above_min_length_around`]
+    /// reports the same thing for a seeded run.
+    #[instrument(skip(self))]
+    pub fn collapse_until_edges_above_min_length_reporting(
+        &mut self,
+        min_length_squared: f32,
+        marked_vertices: &mut HashSet<VertexId>,
+        moved_out: &mut HashSet<VertexId>,
+    ) -> EdgeLengthCleanup {
+        self.collapse_until_edges_above_min_length_inner(
+            min_length_squared,
+            &CollapseRegion::WholeMesh,
+            marked_vertices,
+            Some(moved_out),
+        )
+    }
+
     /// Collapses the short edges around `vertices`, and then whatever their collapse makes
     /// short.
     ///
