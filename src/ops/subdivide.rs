@@ -28,6 +28,7 @@ impl MeshGraph {
             None,
             marked_halfedge_ids,
             marked_vertex_ids,
+            None,
         )
     }
 
@@ -59,6 +60,7 @@ impl MeshGraph {
         max_length_squared: f32,
         marked_halfedge_ids: &mut HashSet<HalfedgeId>,
         marked_vertex_ids: &mut HashSet<VertexId>,
+        created_out: &mut HashSet<VertexId>,
     ) -> EdgeLengthCleanup {
         // Both directions, as in `run_scoped`: `subdivide_edge` re-pairs twins, so which half
         // of a pair is the map's key is not stable across the operation.
@@ -83,6 +85,31 @@ impl MeshGraph {
             Some(&mut scope),
             marked_halfedge_ids,
             marked_vertex_ids,
+            Some(created_out),
+        )
+    }
+
+    /// [`Self::subdivide_until_edges_below_max_length`], reporting every vertex it creates.
+    ///
+    /// A split creates edges - the two halves, and the spokes from the new vertex to the opposite
+    /// corners - and this pass only checks them against the maximum. One can be shorter than the
+    /// caller's minimum, and nothing in the same cleanup will look at it, so a caller that keeps
+    /// per-vertex state next to the mesh, or that has to say whether the mesh is in band, needs
+    /// to know what the pass made rather than guess it from the vertices it marked.
+    #[instrument(skip(self))]
+    pub fn subdivide_until_edges_below_max_length_reporting(
+        &mut self,
+        max_length_squared: f32,
+        marked_halfedge_ids: &mut HashSet<HalfedgeId>,
+        marked_vertex_ids: &mut HashSet<VertexId>,
+        created_out: &mut HashSet<VertexId>,
+    ) -> EdgeLengthCleanup {
+        self.subdivide_until_edges_below_max_length_inner(
+            max_length_squared,
+            None,
+            marked_halfedge_ids,
+            marked_vertex_ids,
+            Some(created_out),
         )
     }
 
@@ -121,6 +148,7 @@ impl MeshGraph {
                 Some(scope),
                 marked_halfedge_ids,
                 marked_vertex_ids,
+                None,
             )
         })
     }
@@ -131,7 +159,9 @@ impl MeshGraph {
         mut scope: Option<&mut HashSet<HalfedgeId>>,
         marked_halfedge_ids: &mut HashSet<HalfedgeId>,
         marked_vertex_ids: &mut HashSet<VertexId>,
+        created_out: Option<&mut HashSet<VertexId>>,
     ) -> EdgeLengthCleanup {
+        let mut created_out = created_out;
         #[cfg(feature = "instrumentation")]
         crate::set_current_op("subdivide");
         #[cfg(feature = "instrumentation")]
@@ -225,6 +255,14 @@ impl MeshGraph {
             if marked_halfedge_ids.contains(&max_he_id) {
                 marked_halfedge_ids.extend(subdivide_edge_result.added_halfedges.iter().copied());
                 marked_vertex_ids.insert(subdivide_edge_result.added_vertex);
+            }
+
+            // Every split creates a vertex, whether or not its half was marked: the marked set
+            // above is the caller's *protection* set and stays conditional, while this is the
+            // answer to "what did the pass change" - a split also creates edges, and an edge
+            // created too short has to be seen by whatever runs next.
+            if let Some(created_out) = created_out.as_deref_mut() {
+                created_out.insert(subdivide_edge_result.added_vertex);
             }
 
             // Geometry created inside the scope belongs to the scope, or the cascade

@@ -328,6 +328,7 @@ fn test_local_subdivide_splits_what_the_move_stretched() {
         max_sqr,
         &mut HashSet::default(),
         &mut HashSet::default(),
+        &mut HashSet::default(),
     );
 
     assert_eq!(outcome, EdgeLengthCleanup::Converged);
@@ -364,6 +365,7 @@ fn test_local_subdivide_refines_deeply_enough() {
         max_sqr,
         &mut HashSet::default(),
         &mut HashSet::default(),
+        &mut HashSet::default(),
     );
 
     assert_eq!(outcome, EdgeLengthCleanup::Converged);
@@ -394,6 +396,7 @@ fn test_local_subdivide_leaves_a_separate_stretched_cluster_alone() {
     mesh.subdivide_until_edges_below_max_length_around(
         [seeded],
         max_sqr,
+        &mut HashSet::default(),
         &mut HashSet::default(),
         &mut HashSet::default(),
     );
@@ -428,8 +431,78 @@ fn test_local_subdivide_on_an_in_band_mesh_does_nothing() {
         2.0,
         &mut HashSet::default(),
         &mut HashSet::default(),
+        &mut HashSet::default(),
     );
 
     assert_eq!(outcome, EdgeLengthCleanup::Converged);
     assert_eq!(mesh.halfedges.len(), halfedges);
+}
+
+/// The report is "every vertex this pass created", and it is not the caller's protection set.
+///
+/// The two used to be the same variable, so a split of an edge whose half was *not* marked
+/// reported nothing — the caller then had no way to seed a collapse over the geometry the
+/// split made, and no way to give the new vertex a collider.
+#[test]
+fn subdivision_reports_every_vertex_it_creates() {
+    let mut mesh = build_grid(2);
+    let before: HashSet<VertexId> = mesh.vertices.keys().collect();
+
+    // Long enough that every internal edge splits, and an empty protection set, so nothing
+    // this pass creates goes into it.
+    let mut marked_halfedges = HashSet::default();
+    let mut marked_vertices = HashSet::default();
+    let mut created: HashSet<VertexId> = HashSet::default();
+    let outcome = mesh.subdivide_until_edges_below_max_length_reporting(
+        1.0,
+        &mut marked_halfedges,
+        &mut marked_vertices,
+        &mut created,
+    );
+
+    assert!(outcome.converged());
+    let added: HashSet<VertexId> = mesh
+        .vertices
+        .keys()
+        .filter(|v| !before.contains(v))
+        .collect();
+    assert_eq!(
+        created.len(),
+        added.len(),
+        "the report has to be exactly the vertices that appeared"
+    );
+    assert_eq!(created, added);
+    assert!(
+        marked_vertices.is_empty(),
+        "nothing was marked, so the protection set stays empty"
+    );
+}
+
+/// The same for the seeded variant: a split is reported even when its half was not marked.
+#[test]
+fn seeded_subdivision_reports_created_vertices_even_unmarked() {
+    let mut mesh = build_grid(2);
+    let ids = grid_ids(&mesh, 2);
+    let seeded = ids[0];
+
+    let mut marked_halfedges = HashSet::default();
+    let mut marked_vertices = HashSet::default();
+    let mut created: HashSet<VertexId> = HashSet::default();
+    let outcome = mesh.subdivide_until_edges_below_max_length_around(
+        [seeded],
+        0.5,
+        &mut marked_halfedges,
+        &mut marked_vertices,
+        &mut created,
+    );
+
+    assert!(!created.is_empty(), "the seeded edges had to split");
+    assert!(outcome.converged());
+    assert!(
+        marked_vertices.is_empty(),
+        "nothing was marked, so the protection set stays empty"
+    );
+    for v_id in &created {
+        assert!(mesh.vertices.contains_key(*v_id));
+    }
 }
