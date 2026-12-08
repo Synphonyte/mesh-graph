@@ -427,26 +427,6 @@ impl MeshGraph {
         }
     }
 
-    /// Flips this edge so that it represents the other diagonal described by the quad formed by the two incident triangles.
-    ///
-    /// ```text
-    ///     *                    *
-    ///    / \                  / \
-    ///   /   \                / ‖ \
-    ///  /     \              /  ‖  \
-    /// * ===== *     =>     *   ‖   *
-    ///  \     /              \  ‖  /
-    ///   \   /                \ ‖ /
-    ///    \ /                  \ /
-    ///     *                    *
-    /// ```
-    ///
-    /// The edge must be interior (a face on both sides), and its two opposite vertices
-    /// must be distinct and not connected already. On a boundary edge this does nothing. Flipping when
-    /// the new edge already exists (e.g. an endpoint has only three neighbours) creates a
-    /// duplicate edge; that is only checked in debug builds, since it costs a scan of a
-    /// vertex's outgoing halfedges.
-    #[instrument(skip(self))]
     /// Whether [`Self::flip_edge`] would give a valid mesh for this halfedge.
     ///
     /// `false` for an edge on the border (there is no second face to flip into), when the two
@@ -475,6 +455,25 @@ impl MeshGraph {
                 .is_none()
     }
 
+    /// Flips this edge so that it represents the other diagonal described by the quad formed by the two incident triangles.
+    ///
+    /// ```text
+    ///     *                    *
+    ///    / \                  / \
+    ///   /   \                / ‖ \
+    ///  /     \              /  ‖  \
+    /// * ===== *     =>     *   ‖   *
+    ///  \     /              \  ‖  /
+    ///   \   /                \ ‖ /
+    ///    \ /                  \ /
+    ///     *                    *
+    /// ```
+    ///
+    /// The edge must be interior (a face on both sides), and its two opposite vertices must be
+    /// distinct and not connected already - [`Self::can_flip_edge`] answers that for a caller
+    /// that wants to know first. On a boundary edge, and on an edge that would become a
+    /// duplicate or a self-loop, this does nothing but log.
+    #[instrument(skip(self))]
     pub fn flip_edge(&mut self, halfedge_id: HalfedgeId) {
         #[cfg(feature = "rerun")]
         self.log_he_rerun("flip", halfedge_id);
