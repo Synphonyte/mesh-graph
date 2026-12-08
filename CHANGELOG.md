@@ -5,6 +5,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-07
+
 - `plane_slice` matches the ends of neighbouring lines within a few ulps of the mesh's own
   scale instead of exactly. At a coordinate of 50 an f32 ulp is 4e-6, so two ends that reach the
   same place by different arithmetic - a snapped vertex against an interpolated crossing, a
